@@ -55,10 +55,11 @@ flowchart LR
 
 | Key | Type | Purpose |
 |---|---|---|
-| `einv:leaderboard` | Sorted Set | Member = `companyId`, score = total points |
-| `einv:processed-deltas:{epochDay}` | Set (TTL) | Daily-bucketed delta IDs already applied, with automatic `EXPIRE` |
-| `einv:projector-checkpoint:{topic}:{partition}` | String (TTL) | Highest applied Kafka offset per partition (tolerates EOS control/abort gaps) |
-| `einv:delta-batch:{topic}:{partition}` | String JSON (TTL) | Pending leaderboard delta batch with pre-update scores for crash recovery |
+| `einv:{leaderboard}:board` | Sorted Set | Member = `companyId`, score = total points (`{leaderboard}` hash tag ensures single-slot Redis Cluster atomicity) |
+| `einv:{leaderboard}:processed-deltas:{epochDay}` | Set (TTL) | Daily-bucketed delta IDs already applied, with automatic `EXPIRE` |
+| `einv:{leaderboard}:projector-checkpoint:{topic}:{partition}` | String (TTL) | Highest applied Kafka offset per partition (tolerates EOS control/abort gaps) |
+| `einv:{leaderboard}:delta-batch:{topic}:{partition}` | String JSON (TTL) | Pending leaderboard delta batch with pre-update scores for crash recovery |
+| `einv:{leaderboard}:rebuild-lock` | String (PX TTL) | Distributed lock token preventing concurrent projector Lua writes during snapshot capture or rebuild |
 
 Exact invoice dedupe is no longer in Redis. It lives in the Kafka Streams `invoice-dedupe-store` RocksDB state store and its changelog topic.
 
@@ -72,13 +73,13 @@ Company points, rank, and discount are derived from the leaderboard; no duplicat
 - **Two-stage reward pipeline.** Streams deduplicates invoices and aggregates 500 ms windows; the projector alone owns Redis Sorted Set updates.
 - **One Lua call per projector batch.** Deltas are deduplicated and coalesced per company inside one atomic script execution, producing one `ZINCRBY` per company per batch.
 - **Recoverable per-partition markers.** The projector stores a per-partition PENDING marker with a TTL, including pre-update scores, so a retry can distinguish “ZINCRBY did not happen” from “it happened before the marker was cleared”.
-- **Minimal DLT.** Invalid event types or missing fields are filtered by the topology into `invoice-events.DLT`; valid records in the same topic are still processed.
+- **Minimal DLT & future-skew quarantine.** Null tombstones, invalid event types/fields, expired timestamps (`EXPIRED_INVOICE_TIMESTAMP`), future timestamps beyond `maxFutureSkewMs` (`FUTURE_TIMESTAMP_SKEW`), and `INVOICE_COMPANY_CONFLICT` duplicates are filtered by the topology into `invoice-events.DLT`; invalid downstream deltas are routed to `company-reward-deltas.DLT`. Valid records in the same topic are still processed.
 - **Infinite retry in the POC.** A persistent Redis outage blocks the affected partition instead of skipping data. Production should use bounded retries and alerting.
-- **Bounded exact dedupe with 3-bucket Bloom cache, expiration & conflict quarantine.** `DedupeProcessor` uses a bounded-retention RocksDB `WindowStore` (`24h` default) so old segments drop in O(1) disk unlink instead of growing forever, plus a 3-bucket `TimeBucketedBloomFilter` (64-bit FNV-1a character hashing + saturation fallback to RocksDB) covering the full retention window and skipping >99.999% of RocksDB reads. Expired timestamps beyond `retentionMs` are quarantined with header `x-dlt-reason=EXPIRED_INVOICE_TIMESTAMP`, and same-`invoiceId` / different-`companyId` duplicates are quarantined to `invoice-events.DLT` with `x-dlt-reason=INVOICE_COMPANY_CONFLICT`.
+- **Bounded exact dedupe with 12-bucket Bloom cache, expiration & conflict quarantine.** `DedupeProcessor` uses a bounded-retention RocksDB `WindowStore` (`24h` default) so old segments drop in O(1) disk unlink instead of growing forever, plus a 12-bucket sliding `TimeBucketedBloomFilter` and bounded warmup (`bloomWarmupMaxKeys`) with a `fallbackWatermark` when warm state exceeds the cap. Expired timestamps beyond `retentionMs` are quarantined with header `x-dlt-reason=EXPIRED_INVOICE_TIMESTAMP`, future-skewed timestamps with `FUTURE_TIMESTAMP_SKEW`, and same-`invoiceId` / different-`companyId` duplicates with `INVOICE_COMPANY_CONFLICT`.
 - **In-memory window index + deterministic `deltaId`.** `WindowAggregatorProcessor` tracks active 500 ms windows in a `TreeMap` synchronized with RocksDB (eliminating `store.all()` full scans and per-event `store.get()` calls) and emits sequence-numbered deterministic `deltaId`s (`partition:windowStart:companyId:seq`).
-- **Tuned RocksDB off-heap cache & compression.** `HighThroughputRocksDBConfig` configures a shared 256 MB `LRUCache`, 16 KB blocks, native SST Bloom filters, and `LZ4` compression (`31 MB` on disk for 3.61M keys).
-- **Admission control & observability.** `InvoiceEventPublisher` enforces a bounded `Semaphore` (`200,000` in-flight) returning `503 Service Unavailable` + `Retry-After: 1` when saturated, while `RewardMetrics` exposes full pipeline counters/timers at `/actuator/metrics` and `/actuator/prometheus`.
-- **Single-RTT rank/summary & non-blocking Top-N micro-cache.** `rank_and_score.lua` computes `ZSCORE` + `ZCOUNT` in one round trip (powering `/rank` and `/api/companies/{id}/summary`), and `top()` uses a 50 ms single-flight stale-while-revalidate cache.
+- **Tuned RocksDB off-heap cache & compression.** `HighThroughputRocksDBConfig` configures a shared 256 MB `LRUCache`, 16 KB blocks, native SST Bloom filters, and `LZ4` compression (`31 MB` on disk for 3.61M keys), capping the small window store at `<= 8 MB` write buffers and `maxBackgroundJobs=2` vs `4` for dedupe stores.
+- **Admission control, atomic circuit breaker & observability.** `InvoiceEventPublisher` enforces a bounded `Semaphore` (`200,000` in-flight) returning `503 Service Unavailable` + `Retry-After: 1` when saturated alongside an `AtomicReference` ring-buffer `PublishCircuitBreaker`, while `RewardMetrics` exposes full pipeline, liveness, skew, invalid-delta, and read-latency metrics at `/actuator/metrics` and `/actuator/prometheus`.
+- **Single-RTT rank/summary, non-blocking Top-N micro-cache & cluster-safe keyspace.** `LeaderboardKeyspace` colocates all board/checkpoint/delta/lock keys under the `{leaderboard}` Redis Cluster hash tag (verified with CRC16-CCITT `hashSlot`), `rank_and_score.lua` computes `ZSCORE` + `ZCOUNT` in one round trip, and `top()` uses a 50 ms single-flight stale-while-revalidate cache (`staleMaxMs=5000`).
 
 ## Phase 2 — Complete working implementation
 
@@ -131,6 +132,7 @@ Company points, rank, and discount are derived from the leaderboard; no duplicat
     │   │   │   └── RewardStreamsConfig.java
     │   │   ├── event/
     │   │   │   ├── CompanyRewardDelta.java
+    │   │   │   ├── EventValidation.java
     │   │   │   └── InvoiceIssuedEvent.java
     │   │   ├── exception/
     │   │   │   ├── ApiExceptionHandler.java
@@ -145,10 +147,12 @@ Company points, rank, and discount are derived from the leaderboard; no duplicat
     │   │   │   ├── DiscountService.java
     │   │   │   ├── LeaderboardApplyService.java
     │   │   │   ├── LeaderboardController.java
+    │   │   │   ├── LeaderboardKeyspace.java
     │   │   │   ├── LeaderboardProjector.java
     │   │   │   └── LeaderboardService.java
     │   │   ├── ledger/
     │   │   │   ├── DedupeLedger.java
+    │   │   │   ├── ExternalLedgerBatchProcessor.java
     │   │   │   └── RedisLwtDedupeLedger.java
     │   │   ├── metrics/
     │   │   │   └── RewardMetrics.java
@@ -170,7 +174,9 @@ Company points, rank, and discount are derived from the leaderboard; no duplicat
     └── test/java/com/vnpt/einvoice/gamification/
         ├── GamificationEndToEndIntegrationTest.java
         ├── Stage3ChaosAndRebuildIntegrationTest.java
-        ├── config/HighThroughputRocksDBConfigTest.java
+        ├── config/
+        │   ├── HighThroughputRocksDBConfigTest.java
+        │   └── RewardStreamsConfigTest.java
         ├── exception/ApiExceptionHandlerTest.java
         ├── invoice/
         │   ├── InvoiceEventPublisherTest.java
@@ -178,9 +184,12 @@ Company points, rank, and discount are derived from the leaderboard; no duplicat
         ├── leaderboard/
         │   ├── DiscountServiceTest.java
         │   ├── LeaderboardApplyServiceIntegrationTest.java
+        │   ├── LeaderboardKeyspaceTest.java
         │   ├── LeaderboardProjectorTest.java
         │   └── LeaderboardServiceTest.java
-        ├── ledger/RedisLwtDedupeLedgerIntegrationTest.java
+        ├── ledger/
+        │   ├── ExternalLedgerProcessorIntegrationTest.java
+        │   └── RedisLwtDedupeLedgerIntegrationTest.java
         └── streams/RewardTopologyTest.java
 ```
 
@@ -188,21 +197,23 @@ Company points, rank, and discount are derived from the leaderboard; no duplicat
 
 | Concern | File |
 |---|---|
-| Producer settings, topics and typed `KafkaTemplate` | `src/main/resources/application.yml`, `application-stage3.yml`, `src/main/java/com/vnpt/einvoice/gamification/config/KafkaConfig.java` |
-| Single/batch publishing, `CircuitBreaker`, `async` / `broker-ack` | `src/main/java/com/vnpt/einvoice/gamification/invoice/InvoiceEventPublisher.java`, `PublishCircuitBreaker.java` |
-| Streams runtime, `EOS_v2`, standby replicas & RocksDB tuning | `src/main/java/com/vnpt/einvoice/gamification/config/RewardStreamsConfig.java`, `HighThroughputRocksDBConfig.java` |
-| Topology, DLT, 3-bucket Bloom + RocksDB / external ledger | `src/main/java/com/vnpt/einvoice/gamification/streams/RewardTopology.java`, `DedupeProcessor.java`, `WindowAggregatorProcessor.java` |
-| Pluggable `CLAIMED -> EMITTED` ledger SPI + Redis CAS Lua | `src/main/java/com/vnpt/einvoice/gamification/ledger/DedupeLedger.java`, `RedisLwtDedupeLedger.java`, `claim_invoice_lwt.lua` |
-| Consistent snapshot, partition-offset manifest & Kafka rebuild | `src/main/java/com/vnpt/einvoice/gamification/snapshot/LeaderboardSnapshotService.java`, `SnapshotController.java` |
-| Stage 3 RF3 64-partition cluster, K8s, Scylla CQL & alerts | `deploy/docker-compose.stage3-cluster.yml`, `deploy/k8s/gamification-stage3.yaml`, `deploy/scylla/schema.cql`, `deploy/monitoring/` |
-| Full E2E, chaos (`tx-abort`, wipe rebuild) & ledger tests | `Stage3ChaosAndRebuildIntegrationTest.java`, `GamificationEndToEndIntegrationTest.java`, `RedisLwtDedupeLedgerIntegrationTest.java` |
+| Producer settings, topics, DLT & typed `KafkaTemplate` | `src/main/resources/application.yml`, `application-stage3.yml`, `src/main/java/com/vnpt/einvoice/gamification/config/KafkaConfig.java` |
+| Input regex validation, publishing, atomic `CircuitBreaker`, `async` / `broker-ack` | `EventValidation.java`, `InvoiceEventPublisher.java`, `PublishCircuitBreaker.java` |
+| Streams runtime, `EOS_v2`, standby replicas & RocksDB tuning | `RewardStreamsConfig.java`, `HighThroughputRocksDBConfig.java` |
+| Topology, DLT, 12-bucket Bloom + RocksDB / external ledger | `RewardTopology.java`, `DedupeProcessor.java`, `WindowAggregatorProcessor.java` |
+| Pluggable `CLAIMED -> EMITTED` ledger SPI, pipelined batch processor & Redis CAS | `DedupeLedger.java`, `ExternalLedgerBatchProcessor.java`, `RedisLwtDedupeLedger.java`, `claim_invoice_lwt.lua` |
+| Cluster hash-tagged Redis keyspace, Lua projector & micro-cache | `LeaderboardKeyspace.java`, `LeaderboardApplyService.java`, `LeaderboardProjector.java`, `LeaderboardService.java` |
+| Consistent snapshot, distributed lock, barrier reconstruction & `X-Admin-Token` | `LeaderboardSnapshotService.java`, `LeaderboardSnapshot.java`, `SnapshotController.java` |
+| Stage 3 RF3 64-partition cluster, split K8s roles, Scylla CQL & alerts | `deploy/docker-compose.stage3-cluster.yml`, `deploy/k8s/gamification-stage3.yaml`, `deploy/scylla/schema.cql`, `deploy/monitoring/` |
+| Full E2E, chaos (`tx-abort`, wipe rebuild), pipelined ledger & keyspace tests | `Stage3ChaosAndRebuildIntegrationTest.java`, `ExternalLedgerProcessorIntegrationTest.java`, `LeaderboardKeyspaceTest.java`, `GamificationEndToEndIntegrationTest.java` |
 
 ### Lua scripts
 
-- `src/main/resources/scripts/apply_delta_batch.lua`: partition offset checkpointing, daily-bucketed TTL delta Sets, company coalescing, leaderboard update, and `PENDING` crash recovery.
+- `src/main/resources/scripts/apply_delta_batch.lua`: `rebuild-lock` fencing (`KEYS[4]`/`ARGV[4]`), partition offset checkpointing, daily-bucketed TTL delta Sets, company coalescing, leaderboard update, and `PENDING` crash recovery.
+- `src/main/resources/scripts/claim_invoice_lwt.lua`: atomic Redis CAS state transitions (`CLAIMED -> EMITTED`) supporting pipelined batch deduplication in `external-ledger` mode.
 - `src/main/resources/scripts/rank_and_score.lua`: single-RTT atomic `ZSCORE` + `ZCOUNT` for competition rank and `/summary`.
 
-Both scripts execute via `EVALSHA`. Invoice dedupe is owned by the Kafka Streams RocksDB `WindowStore`, not by Redis.
+Both `apply_delta_batch.lua` and `rank_and_score.lua` execute via `EVALSHA` (all projector/board/checkpoint/lock keys share the `{leaderboard}` Redis Cluster hash tag). Exact invoice dedupe lives in the Kafka Streams RocksDB `WindowStore` in default mode, or in `RedisLwtDedupeLedger` via `ExternalLedgerBatchProcessor` when `app.dedupe.mode=external-ledger`.
 
 ## Phase 3 — Local testing
 
@@ -366,7 +377,7 @@ Wait until the 500 ms window flush and the projector have run (normally under tw
 
 ```bash
 curl -s http://localhost:8080/api/companies/COMPANY-A/points
-docker compose exec -T redis redis-cli ZSCORE einv:leaderboard COMPANY-A
+docker compose exec -T redis redis-cli ZSCORE 'einv:{leaderboard}:board' COMPANY-A
 ```
 
 Both values remain `10`. The Kafka event is new, but the invoice ID already exists in the Streams dedupe store.
@@ -397,13 +408,14 @@ export JAVA_HOME=$(/usr/libexec/java_home -v 25)
 mvn test
 ```
 
-Expected: **56 automated tests** (`mvn test` / `mvn clean package`), 0 failures, 0 errors:
-- `Stage3ChaosAndRebuildIntegrationTest` (Testcontainers real Kafka 4.4.0 + Redis 7.4): `read_committed` handling of aborted Kafka transactions + offset gaps, disaster Redis `FLUSHDB` + consistent snapshot/barrier suffix rebuild, cold Kafka retention rebuild, and batched `BROKER_ACK` durability mode.
-- `RedisLwtDedupeLedgerIntegrationTest` (Testcontainers Redis 7.4 + `TopologyTestDriver`): atomic `CLAIMED -> EMITTED` Lua CAS, uncommitted offset/expired lease recovery, conflict quarantine, and partition-independent Streams topology (zero local dedupe RocksDB store).
-- `GamificationEndToEndIntegrationTest` (Testcontainers real Kafka 4.4.0 + Redis 7.4 + full Spring Boot HTTP server): REST single/batch, competition ranking, discount tiers, duplicate replay, company conflict quarantine to DLT, poison-pill resilience, `kafkaStreams` Actuator health component, path-variable validation, and live Micrometer metrics.
-- `LeaderboardApplyServiceIntegrationTest` (Testcontainers Redis 7.4): multi-day bucketed TTL Sets, offset checkpoint gap tolerance, atomic `PENDING` crash recovery & partial mismatch rollback rejection, zero-points Lua guard, and atomic 1-RTT `rank_and_score.lua`.
-- `RewardTopologyTest`: dedupe, null/mismatched key & expired-timestamp DLT routing, conflict quarantine, multi-bucket Bloom + saturation fallback, and disk RocksDB restart restoration for dedupe & `nextEmitSeq`.
-- Unit tests covering `PublishCircuitBreaker` + `BROKER_ACK`, `HighThroughputRocksDBConfig` (12-thread concurrent config & cleanup), `LeaderboardProjector` multi-partition grouping, `LeaderboardService` Top-100 slicing & cold-start single-flight cache, `InvoiceEventPublisher` partial-batch backpressure & permit safety, `DiscountService`, and `ApiExceptionHandler`.
+Expected: **78 automated tests** (`mvn test` / `mvn clean package`), 0 failures, 0 errors:
+- `Stage3ChaosAndRebuildIntegrationTest` (Testcontainers real Kafka 4.4.0 + Redis 7.4): `read_committed` handling of aborted Kafka transactions + offset gaps, disaster Redis `FLUSHDB` + consistent snapshot/barrier suffix rebuild, cold Kafka retention rebuild, `X-Admin-Token` auth gating (`401`/`403`), distributed `rebuild-lock` fencing, and batched `BROKER_ACK` durability mode.
+- `ExternalLedgerProcessorIntegrationTest` (Testcontainers Kafka + Redis): full pipelined `ExternalLedgerBatchProcessor` flow (`claimBatch` -> `company-reward-deltas` `acks=all` -> `markEmittedBatch` -> Redis leaderboard) with `RewardStreamsConfig` disabled (`app.dedupe.mode=external-ledger`, zero local RocksDB state), verifying duplicate replay, company conflict quarantine, and `IN_FLIGHT_CLAIMED_BY_OTHER` retry safety.
+- `RedisLwtDedupeLedgerIntegrationTest` (Testcontainers Redis 7.4 + `TopologyTestDriver`): single and pipelined batch `CLAIMED -> EMITTED` Lua CAS, uncommitted offset/expired lease recovery, and conflict quarantine.
+- `GamificationEndToEndIntegrationTest` (Testcontainers real Kafka 4.4.0 + Redis 7.4 + full Spring Boot HTTP server): REST single/batch, competition ranking, discount tiers, duplicate replay, company conflict quarantine to DLT, poison-pill resilience, `kafkaStreams` Actuator health component, path-variable & `@Pattern` validation, and live Micrometer metrics.
+- `LeaderboardApplyServiceIntegrationTest` (Testcontainers Redis 7.4): `{leaderboard}` cluster-tagged multi-day bucketed TTL Sets, offset checkpoint gap tolerance, `rebuild-lock` fencing, atomic `PENDING` crash recovery & partial mismatch rollback rejection, zero-points Lua guard, and atomic 1-RTT `rank_and_score.lua`.
+- `RewardTopologyTest` & `RewardStreamsConfigTest`: dedupe, null tombstones, mismatched key, expired-timestamp & future-timestamp skew DLT routing, conflict quarantine, 12-bucket Bloom + bounded warmup fallback, disk RocksDB restart restoration, and conditional disabling of `RewardStreamsConfig` in `external-ledger` mode.
+- Unit tests covering `LeaderboardKeyspace` CRC16-CCITT slot colocation across all keys, `PublishCircuitBreaker` atomic snapshot & epoch-safe `HALF_OPEN` probes + `BROKER_ACK`, `HighThroughputRocksDBConfig` (small window store buffer caps + concurrent config cleanup), `LeaderboardProjector` multi-partition grouping & invalid-delta DLT routing, `LeaderboardService` Top-100 slicing, cache invalidation & single-flight cache, `InvoiceEventPublisher` permit-before-breaker safety, `DiscountService`, and `ApiExceptionHandler`.
 
 ### 11. Run the performance benchmark
 
@@ -468,20 +480,20 @@ A 100,000-event run is dominated by the fixed 500 ms window and projection drain
 | RocksDB footprint (3.61M keys, LZ4) | — | **31 MB on disk** |
 | Graceful restart & state restore (3.61M keys) | — | **30.41 s** (`33.97 s` earlier) `REBALANCING → RUNNING`; replay & conflict added **0 pts**, fresh invoice awarded **10 pts** |
 | Under-load leaderboard p95 (post-hardening, Top-100 cache) | — | **3.54 – 8.32 ms p95** across 17.9k–24.0k concurrent reads (`0.29 – 1.06 ms` post-drain; `3,609,997 / 3,610,000` Bloom skips = **99.9999%**, `32 MB` RocksDB) |
-| Automated JUnit + Testcontainers E2E & Stage 3 Chaos | — | **56/56 passed** (`-Xlint:unchecked` clean) |
+| Automated JUnit + Testcontainers E2E & Stage 3 Chaos | — | **78/78 passed** (`-Xlint:unchecked` & `-showWarnings` clean) |
 
-#### Stage 3 Engineering Suite verification (multi-mode + disaster rebuild)
+#### Stage 3 Engineering Suite verification (post-Architect hardening + live drills)
 
-Using `scripts/Stage3LoadBenchmark.java` (Benchmark Contract reporting `offered / accepted / durable / processed / applied` rates, freshness probes, concurrent reads, and `droppedIterations`) plus `POST /api/admin/snapshots` & `/rebuild`:
+Using `scripts/Stage3LoadBenchmark.java` (Benchmark Contract reporting `offered / accepted / durable / processed / applied` rates, freshness probes, concurrent reads, and `droppedIterations`) plus `POST /api/admin/snapshots` & `/rebuild` (gated by `X-Admin-Token`):
 
 | Stage 3 Mode / Drill | Measured Rate & Latency | Correctness / Recovery Proof |
 |---|---|---|
-| **Mode A:** `async` + `streams-rocksdb` (300k, 1,000/req) | **256.8k offered/s**, **261.1k accepted/s**, **103.6k durable/s**, **101.9k applied/s**, `0.67 ms` post-drain P95, `21.29 ms` under-load P95, `944.8 ms` freshness P50 (`1,665.8 ms` P95) | `0` 503s, `0` dropped iterations, `3,000,020` exact points, `5,000` duplicates = 0 pts |
-| **Snapshot + `FLUSHDB` + Kafka Suffix Rebuild** | `583 ms` total rebuild RTO (`12` partition offsets, `4,419` delta markers restored, `120` suffix records replayed) | `3,000,020` snapshot + `10,000` suffix -> wiped to `0` -> rebuilt to **exact `3,010,020`** |
-| **Mode B:** Batched `broker-ack` (`RPO=0`, `acks=all`, 200k) | **67.6k – 108.5k durable accepted/s**, **53.3k – 64.0k applied/s**, `1.24 – 1.40 ms` post-drain P95, `14.05 – 14.94 ms` under-load P95 | Virtual Threads pay 1 broker RTT per 1,000 invoices; `2,000,020–2,000,030` exact pts |
-| **Mode C:** `external-ledger` (`RedisLwtDedupeLedger`, 50k) | **83.0k accepted/s**, **4.5k applied/s** (`CLAIM` + `EMIT` external Lua RTT per event, zero local RocksDB dedupe store) | Partition-independent `CLAIMED -> EMITTED` state machine; `500,010` exact pts |
+| **Mode A:** `async` + `streams-rocksdb` (300k, 1,000/req) | **272.9k offered/s**, **277.4k accepted/s**, **133.2k durable/s**, **131.1k applied/s**, `0.29 ms` post-drain P95, `27.83 ms` under-load P95 (`1.50 ms` P50, `66.59 ms` P99 across 1,476 reads), `1,271.5 ms` freshness P50/P95 | `0` 503s, `0` dropped iterations, `3,000,010` exact points, `5,000` duplicates = 0 pts |
+| **Admin Auth + Snapshot + `FLUSHDB` + Kafka Suffix Rebuild** | `401` unauthenticated, `403` wrong `X-Admin-Token`; `1,112 ms` rebuild RTO (`12` partitions, `4,414` delta markers, `120` suffix records, distributed `rebuild-lock`) | `3,000,010` snapshot + `10,000` suffix -> wiped to `0` -> rebuilt to **exact `3,010,010`** (`21` companies) |
+| **Mode B:** Batched `broker-ack` (`RPO=0`, `acks=all`, 200k) | **73.4k offered/s**, **74.1k durable accepted/s**, **51.4k durable/s**, **50.9k applied/s**, `1.36 ms` post-drain P95, `30.55 ms` under-load P95 (`53.3k–64.0k applied/s` pre-hardening warm runs) | Virtual Threads pay 1 broker RTT per 1,000 invoices; `2,000,020` exact pts (`2,000` duplicates = 0 pts) |
+| **Mode C:** Pipelined `external-ledger` (`ExternalLedgerBatchProcessor`, 100k) | **180.5k accepted/s**, **31.4k applied/s** (`~7x` faster than unpipelined `4.5k/s`), `217.5 ms` freshness P50 (`1,174.8 ms` P95), `1.43 ms` post-drain P95, `13.43 ms` under-load P95 (`1.36 ms` P50) | Zero local RocksDB state (`RewardStreamsConfig` disabled), `1,000,020` exact pts, `5,000` duplicates = 0 pts |
 
-Cluster production manifests (`deploy/docker-compose.stage3-cluster.yml` 3-broker RF3 64-partition Kafka KRaft, `deploy/k8s/gamification-stage3.yaml` StatefulSet/HPA, `deploy/monitoring/` Prometheus rules, `deploy/scylla/schema.cql`, and `src/main/resources/application-stage3.yml`) are ready for multi-node 300k/1M sustained hardware soak testing.
+Cluster production manifests (`deploy/docker-compose.stage3-cluster.yml` 3-broker RF3 64-partition Kafka KRaft, `deploy/k8s/gamification-stage3.yaml` split across `gamification-api` / `gamification-streams` / `gamification-projector` Deployments/StatefulSet/HPA, `deploy/monitoring/` Prometheus rules, `deploy/scylla/schema.cql`, and `src/main/resources/application-stage3.yml`) are ready for multi-node 300k/1M sustained hardware soak testing.
 
 Across the three final 1M-event direct Kafka runs (concurrent with 8 HTTP leaderboard reader threads on the same Apple M4 host), end-to-end throughput measured `99,746.53`, `138,627.96`, and `98,800.41` events/s with pipeline backlog drain rates of `175k–201k` events/s, while a 500,000-event REST batch run measured `142,788.10` accepted events/s and `96,606.04` E2E events/s. Post-drain leaderboard p95 stayed at `0.27–1.05 ms` and under-load concurrent read p95 improved to `13.55–17.19 ms`.
 
@@ -499,15 +511,16 @@ Full machine-readable output: `docs/benchmark-results.json`.
 
 ## Validation and error behavior
 
-- Blank or oversized request fields and empty/oversized batches return `400`.
+- Blank, invalid (`^[A-Za-z0-9._-]+$`, max 64 chars via `EventValidation`), or oversized request fields and empty/oversized batches return `400`.
 - Malformed JSON, a non-numeric `limit`, and `limit` outside 1–100 return `400`.
 - A non-JSON content type returns `415`.
-- Saturated ingestion (`max-in-flight` exceeded) or Kafka producer rejection returns `503` (`Retry-After: 1` on overload).
-- The API queues Kafka publishing asynchronously and returns `202` with status `PUBLISHING`; asynchronous delivery failures are logged and counted via Micrometer, so clients retry with the same `invoiceId` when needed.
+- When `app.admin.token` is set, `/api/admin/snapshots*` returns `401` when `X-Admin-Token` is missing and `403` when the token fails constant-time comparison.
+- Saturated ingestion (`max-in-flight` exceeded), open circuit breaker, or Kafka producer rejection returns `503` (`Retry-After: 1` on overload).
+- The API queues Kafka publishing asynchronously in `async` mode (`PUBLISHING`) or awaits `CompletableFuture.allOf(...)` per batch on Virtual Threads in `broker-ack` mode (`DURABLE`, RPO=0).
 - Redis read failure returns `503`.
-- Projector Redis failure is not committed. The POC retries the full batch every second until processing succeeds.
+- Projector Redis failure is not committed. The POC retries the full batch until processing succeeds and increments error/failure counters; invalid deltas in `company-reward-deltas` are dead-lettered to `company-reward-deltas.DLT`.
 - The projector consumes with `isolation.level=read_committed`, so aborted Streams transactions are not applied.
-- Invalid event types, missing fields, and `INVOICE_COMPANY_CONFLICT` duplicates are routed by the topology to `invoice-events.DLT`; malformed JSON poison pills are logged and skipped via `LogAndContinueExceptionHandler` so the pipeline never stalls.
+- Null tombstones, invalid event types/fields, `EXPIRED_INVOICE_TIMESTAMP`, `FUTURE_TIMESTAMP_SKEW`, and `INVOICE_COMPANY_CONFLICT` duplicates are routed by the topology to `invoice-events.DLT`; malformed JSON poison pills are logged and skipped via `LogAndContinueExceptionHandler` (and out-of-range timestamps via `LogAndSkipOnInvalidTimestamp`) so the pipeline never stalls.
 
 ## Shutdown
 

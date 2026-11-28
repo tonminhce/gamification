@@ -152,15 +152,17 @@ class GamificationEndToEndIntegrationTest {
         });
         assertTrue(sawConflictHeader, "Expected conflict record with x-dlt-reason header in DLT");
 
-        // 7. Verify Actuator health (including kafkaStreams) and Micrometer dedupe/projector metrics
+        // 7. Verify Actuator health (including kafkaStreams, liveness, readiness) and Micrometer dedupe/projector metrics
         JsonNode health = getJson("/actuator/health");
         assertEquals("UP", health.path("status").asString());
         assertEquals("UP", health.path("components").path("kafkaStreams").path("status").asString());
+        assertEquals("UP", getJson("/actuator/health/liveness").path("status").asString());
+        assertEquals("UP", getJson("/actuator/health/readiness").path("status").asString());
 
         waitForMetricAtLeast("gamification.streams.dedupe.duplicate", 3.0);
         waitForMetricAtLeast("gamification.streams.dedupe.conflict", 1.0);
 
-        // 8. Verify PathVariable Bean Validation rejects oversized companyId
+        // 8. Verify Bean Validation rejects oversized & unsafe-character IDs
         HttpRequest invalidCompanyReq = HttpRequest.newBuilder(
                         URI.create("http://localhost:" + port + "/api/companies/" + "C".repeat(65) + "/points"))
                 .timeout(Duration.ofSeconds(5))
@@ -168,6 +170,14 @@ class GamificationEndToEndIntegrationTest {
                 .build();
         HttpResponse<String> invalidCompanyResp = http.send(invalidCompanyReq, HttpResponse.BodyHandlers.ofString());
         assertEquals(400, invalidCompanyResp.statusCode());
+
+        HttpRequest badPatternGet = HttpRequest.newBuilder(
+                        URI.create("http://localhost:" + port + "/api/companies/BAD$CO/points"))
+                .timeout(Duration.ofSeconds(5))
+                .GET()
+                .build();
+        assertEquals(400, http.send(badPatternGet, HttpResponse.BodyHandlers.ofString()).statusCode());
+        assertEquals(400, postJson("/api/invoices/simulate", Map.of("invoiceId", "INV$BAD", "companyId", "E2E-GOLD")).statusCode());
     }
 
     private void sendInvalidAndPoisonEventsToKafka() throws Exception {

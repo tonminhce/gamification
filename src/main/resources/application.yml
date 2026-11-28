@@ -23,8 +23,8 @@ spring:
       properties:
         enable.idempotence: true
         max.in.flight.requests.per.connection: 5
-        delivery.timeout.ms: 10000
-        request.timeout.ms: 5000
+        delivery.timeout.ms: 4500
+        request.timeout.ms: 2000
         max.block.ms: 2000
         spring.json.add.type.headers: false
     consumer:
@@ -62,26 +62,56 @@ management:
   endpoint:
     health:
       show-details: always
+      probes:
+        enabled: true
+      validate-group-membership: false
+      group:
+        liveness:
+          include: livenessState,kafkaStreamsLiveness
+        readiness:
+          include: readinessState,kafkaStreams,redis
+  health:
+    livenessstate:
+      enabled: true
+    readinessstate:
+      enabled: true
 
 app:
+  roles:
+    ingress-enabled: ${APP_ROLES_INGRESS_ENABLED:true}
+    read-api-enabled: ${APP_ROLES_READ_API_ENABLED:true}
+    streams-enabled: ${APP_ROLES_STREAMS_ENABLED:true}
+    projector-enabled: ${APP_ROLES_PROJECTOR_ENABLED:true}
+    admin-enabled: ${APP_ROLES_ADMIN_ENABLED:true}
+  admin:
+    token: ${APP_ADMIN_TOKEN:}
   kafka:
     topic: invoice-events
     delta-topic: company-reward-deltas
     dlt-topic: invoice-events.DLT
+    delta-dlt-topic: company-reward-deltas.DLT
     partitions: 12
+    delta-partitions: ${app.kafka.partitions}
+    dlt-partitions: 1
     replication-factor: 1
+    min-insync-replicas: 1
   streams:
     application-id: einvoice-reward-streams
     threads: 6
     commit-interval-ms: 500
     state-dir: ${STREAMS_STATE_DIR:./data/einvoice-reward-streams}
+    cache-max-bytes-mb: 64
     rocksdb-block-cache-mb: 256
     rocksdb-write-buffer-mb: 16
+    bloom-warmup-max-keys: 2000000
   dedupe:
     mode: ${APP_DEDUPE_MODE:streams-rocksdb}
     claim-lease-ms: 5000
     retention-ms: 86400000
+    max-future-skew-ms: 300000
     bloom-expected-insertions: 4000000
+    bloom-buckets: 12
+    external-batch-max-poll: 1000
   window:
     size-ms: 500
     punctuation-ms: 100
@@ -95,11 +125,14 @@ app:
       open-duration-ms: 5000
       half-open-max-probes: 5
   leaderboard:
-    key: einv:leaderboard
-    processed-delta-set: "einv:processed-deltas"
+    namespace: "einv:{leaderboard}"
+    key: "${app.leaderboard.namespace}:board"
+    processed-delta-set: "${app.leaderboard.namespace}:processed-deltas"
     top-cache-ttl-ms: 50
+    stale-max-ms: 5000
   reward:
     batch-marker-ttl-seconds: 604800
+    max-lua-batch-deltas: 500
   snapshot:
     dir: ${SNAPSHOT_DIR:./data/snapshots}
 

@@ -150,4 +150,54 @@ class LeaderboardServiceTest {
 
         verify(zSetOperations, times(1)).reverseRangeWithScores(KEY, 0, 99);
     }
+
+    @Test
+    void invalidateTopCacheForcesFreshRedisRead() {
+        Set<ZSetOperations.TypedTuple<String>> first = new LinkedHashSet<>();
+        first.add(new DefaultTypedTuple<>("COMPANY-A", 100.0));
+        Set<ZSetOperations.TypedTuple<String>> second = new LinkedHashSet<>();
+        second.add(new DefaultTypedTuple<>("COMPANY-A", 500.0));
+        when(zSetOperations.reverseRangeWithScores(KEY, 0, 99))
+                .thenReturn(first)
+                .thenReturn(second);
+
+        LeaderboardService cachedService = new LeaderboardService(redisTemplate, new DiscountService(), KEY, 5_000L);
+        assertEquals(100L, cachedService.top(10).entries().getFirst().points());
+
+        cachedService.invalidateTopCache();
+        assertEquals(500L, cachedService.top(10).entries().getFirst().points());
+        verify(zSetOperations, times(2)).reverseRangeWithScores(KEY, 0, 99);
+    }
+
+    @Test
+    void staleMaxMsBypassesOverlyStaleCacheDuringContendedRefresh() throws Exception {
+        Set<ZSetOperations.TypedTuple<String>> initial = new LinkedHashSet<>();
+        initial.add(new DefaultTypedTuple<>("COMPANY-A", 100.0));
+        Set<ZSetOperations.TypedTuple<String>> refreshed = new LinkedHashSet<>();
+        refreshed.add(new DefaultTypedTuple<>("COMPANY-A", 999.0));
+
+        var blocker = new java.util.concurrent.CountDownLatch(1);
+        var refreshStarted = new java.util.concurrent.CountDownLatch(1);
+        when(zSetOperations.reverseRangeWithScores(KEY, 0, 99))
+                .thenReturn(initial)
+                .thenAnswer(inv -> {
+                    refreshStarted.countDown();
+                    blocker.await();
+                    return refreshed;
+                });
+        when(zSetOperations.reverseRangeWithScores(KEY, 0, 9)).thenReturn(refreshed);
+
+        LeaderboardService cachedService = new LeaderboardService(redisTemplate, new DiscountService(), KEY, 20L, 40L);
+        assertEquals(100L, cachedService.top(10).entries().getFirst().points());
+
+        Thread.sleep(60L);
+        try (var pool = Executors.newSingleThreadExecutor()) {
+            Future<LeaderboardResponse> slowRefresh = pool.submit(() -> cachedService.top(10));
+            refreshStarted.await();
+            // Concurrent reader sees cache exceeded staleMaxMs=40ms and reads fresh instead of returning stale 100
+            assertEquals(999L, cachedService.top(10).entries().getFirst().points());
+            blocker.countDown();
+            assertEquals(999L, slowRefresh.get().entries().getFirst().points());
+        }
+    }
 }

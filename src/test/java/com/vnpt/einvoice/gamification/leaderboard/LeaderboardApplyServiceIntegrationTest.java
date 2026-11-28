@@ -3,6 +3,7 @@ package com.vnpt.einvoice.gamification.leaderboard;
 import com.vnpt.einvoice.gamification.api.CompanySummaryResponse;
 import com.vnpt.einvoice.gamification.api.RankResponse;
 import com.vnpt.einvoice.gamification.event.CompanyRewardDelta;
+import com.vnpt.einvoice.gamification.metrics.RewardMetrics;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -17,6 +18,7 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -28,8 +30,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Testcontainers
 class LeaderboardApplyServiceIntegrationTest {
 
-    private static final String LEADERBOARD = "einv:leaderboard";
-    private static final String PROCESSED_DELTAS = "einv:processed-deltas";
+    private static final LeaderboardKeyspace KEYSPACE = LeaderboardKeyspace.defaultKeyspace();
+    private static final String LEADERBOARD = KEYSPACE.leaderboardKey();
+    private static final String PROCESSED_DELTAS = KEYSPACE.processedDeltaSetPrefix();
     private static final long TTL_SECONDS = 604_800L;
 
     @Container
@@ -54,7 +57,13 @@ class LeaderboardApplyServiceIntegrationTest {
             connection.serverCommands().flushDb();
             return null;
         });
-        service = new LeaderboardApplyService(redisTemplate, LEADERBOARD, PROCESSED_DELTAS, TTL_SECONDS);
+        service = new LeaderboardApplyService(
+                redisTemplate,
+                KEYSPACE,
+                TTL_SECONDS,
+                LeaderboardApplyService.DEFAULT_MAX_LUA_BATCH_DELTAS,
+                RewardMetrics.noop()
+        );
         leaderboardService = new LeaderboardService(redisTemplate, new DiscountService(), LEADERBOARD);
     }
 
@@ -111,7 +120,7 @@ class LeaderboardApplyServiceIntegrationTest {
                 record(delta("D-12", "COMPANY-B", 20, now), 12)
         );
         assertEquals(2, service.applyPartitionBatch(firstPoll, "company-reward-deltas:0"));
-        assertEquals("12", redisTemplate.opsForValue().get("einv:projector-checkpoint:company-reward-deltas:0"));
+        assertEquals("12", redisTemplate.opsForValue().get(KEYSPACE.checkpointKey("company-reward-deltas:0")));
 
         List<ConsumerRecord<String, CompanyRewardDelta>> redelivery = List.of(
                 record(delta("D-11-NEW", "COMPANY-A", 999, now), 11),
@@ -126,32 +135,33 @@ class LeaderboardApplyServiceIntegrationTest {
                 "company-reward-deltas:0"
         ));
         assertEquals(60.0, redisTemplate.opsForZSet().score(LEADERBOARD, "COMPANY-A"));
-        assertEquals("15", redisTemplate.opsForValue().get("einv:projector-checkpoint:company-reward-deltas:0"));
+        assertEquals("15", redisTemplate.opsForValue().get(KEYSPACE.checkpointKey("company-reward-deltas:0")));
     }
 
     @Test
     void recoversPendingMarkerAtomicallyAndRejectsPartialMismatchWithoutMutatingRedis() {
         Instant now = Instant.parse("2026-11-28T01:00:00Z");
         long epochDay = now.getEpochSecond() / 86_400L;
-        String bucketKey = PROCESSED_DELTAS + ":" + epochDay;
+        String bucketKey = KEYSPACE.processedDeltaBucketKey(epochDay);
+        String pendingKey = KEYSPACE.deltaBatchKey("company-reward-deltas:1");
 
         // Pre-seed COMP-ALREADY at scoreAfter (100) while COMP-PENDING is still at scoreBefore (0).
         redisTemplate.opsForZSet().add(LEADERBOARD, "COMP-ALREADY", 100.0);
         String mixedPendingJson = """
                 {"state":"PENDING","buckets":[{"key":"%s","ids":["D-CRASH-MIX"]}],"companies":[{"companyId":"COMP-ALREADY","deltaPoints":40,"scoreBefore":60},{"companyId":"COMP-PENDING","deltaPoints":20,"scoreBefore":0}]}
                 """.formatted(bucketKey).trim();
-        redisTemplate.opsForValue().set("einv:delta-batch:company-reward-deltas:1", mixedPendingJson);
+        redisTemplate.opsForValue().set(pendingKey, mixedPendingJson);
 
         assertEquals(0, service.applyDeltas(List.of(delta("D-CRASH-MIX", "COMP-PENDING", 20, now)), "company-reward-deltas:1"));
         assertEquals(100.0, redisTemplate.opsForZSet().score(LEADERBOARD, "COMP-ALREADY"));
         assertEquals(20.0, redisTemplate.opsForZSet().score(LEADERBOARD, "COMP-PENDING"));
-        assertNull(redisTemplate.opsForValue().get("einv:delta-batch:company-reward-deltas:1"));
+        assertNull(redisTemplate.opsForValue().get(pendingKey));
 
         // Mismatch on second company must NOT mutate COMP-ALREADY or write D-BAD to the processed set.
         String badMarker = """
                 {"state":"PENDING","buckets":[{"key":"%s","ids":["D-BAD"]}],"companies":[{"companyId":"COMP-ALREADY","deltaPoints":10,"scoreBefore":100},{"companyId":"COMP-PENDING","deltaPoints":10,"scoreBefore":5}]}
                 """.formatted(bucketKey).trim();
-        redisTemplate.opsForValue().set("einv:delta-batch:company-reward-deltas:1", badMarker);
+        redisTemplate.opsForValue().set(pendingKey, badMarker);
 
         assertThrows(
                 DataAccessException.class,
@@ -159,6 +169,66 @@ class LeaderboardApplyServiceIntegrationTest {
         );
         assertEquals(100.0, redisTemplate.opsForZSet().score(LEADERBOARD, "COMP-ALREADY"));
         assertFalse(Boolean.TRUE.equals(redisTemplate.opsForSet().isMember(bucketKey, "D-BAD")));
+    }
+
+    @Test
+    void rejectsProjectorApplyWhenRebuildLockHeldAndAllowsMatchingLockToken() {
+        Instant now = Instant.parse("2026-11-28T01:00:00Z");
+        redisTemplate.opsForValue().set(KEYSPACE.rebuildLockKey(), "rebuild-token-xyz");
+
+        List<ConsumerRecord<String, CompanyRewardDelta>> batch = List.of(
+                record(delta("D-FENCE-1", "COMP-FENCE", 10, now), 1L)
+        );
+
+        // Remote projector pod without lock token must be rejected atomically in Lua
+        DataAccessException rejected = assertThrows(
+                DataAccessException.class,
+                () -> service.applyPartitionBatch(batch, "company-reward-deltas:0")
+        );
+        assertTrue(rejected.getMostSpecificCause().getMessage().contains("rebuild in progress"));
+        assertNull(redisTemplate.opsForZSet().score(LEADERBOARD, "COMP-FENCE"));
+
+        // Mismatched lock token must also be rejected
+        assertThrows(
+                DataAccessException.class,
+                () -> service.applyPartitionBatchWithLock(batch, "company-reward-deltas:0", "wrong-token")
+        );
+
+        // Matching rebuild token succeeds
+        assertEquals(1, service.applyPartitionBatchWithLock(batch, "company-reward-deltas:0", "rebuild-token-xyz"));
+        assertEquals(10.0, redisTemplate.opsForZSet().score(LEADERBOARD, "COMP-FENCE"));
+
+        // Once lock is deleted, passing a stale non-empty token is rejected with 'rebuild lock lost'
+        redisTemplate.delete(KEYSPACE.rebuildLockKey());
+        assertThrows(
+                DataAccessException.class,
+                () -> service.applyPartitionBatchWithLock(
+                        List.of(record(delta("D-FENCE-2", "COMP-FENCE", 10, now), 2L)),
+                        "company-reward-deltas:0",
+                        "rebuild-token-xyz"
+                )
+        );
+    }
+
+    @Test
+    void chunksLargeBatchByMaxLuaBatchDeltas() {
+        Instant now = Instant.parse("2026-11-28T01:00:00Z");
+        LeaderboardApplyService chunkedService = new LeaderboardApplyService(
+                redisTemplate,
+                KEYSPACE,
+                TTL_SECONDS,
+                3,
+                RewardMetrics.noop()
+        );
+        List<ConsumerRecord<String, CompanyRewardDelta>> records = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            records.add(record(delta("D-CHUNK-" + i, "COMP-CHUNK", 10, now), i));
+        }
+
+        assertEquals(10, chunkedService.applyPartitionBatch(records, "company-reward-deltas:2"));
+        assertEquals(100.0, redisTemplate.opsForZSet().score(LEADERBOARD, "COMP-CHUNK"));
+        assertEquals("9", redisTemplate.opsForValue().get(KEYSPACE.checkpointKey("company-reward-deltas:2")));
+        assertEquals(0, chunkedService.applyPartitionBatch(records, "company-reward-deltas:2"));
     }
 
     @Test

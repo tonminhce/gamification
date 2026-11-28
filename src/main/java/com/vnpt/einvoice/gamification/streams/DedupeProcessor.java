@@ -24,11 +24,11 @@ import java.util.Objects;
 
 /**
  * Partition-local exact invoice deduplicator backed by a bounded-retention RocksDB WindowStore
- * and a 3-generation time-bucketed primitive Bloom filter negative cache.
+ * and a multi-bucket sliding primitive Bloom filter negative cache.
  *
- * <p>First-seen invoices skip RocksDB lookups on Bloom miss; Bloom hits (and saturated buckets)
- * always verify against the persistent store so false positives never drop valid invoices.
- * Out-of-retention timestamps and invoice-company conflicts are quarantined to DLT without award.
+ * <p>Rejects future-skewed timestamps before mutating watermarks or RocksDB state, skips RocksDB
+ * lookups on Bloom misses, and guarantees zero false negatives even under bucket saturation or
+ * bounded warmup truncation.
  */
 public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, String, InvoiceIssuedEvent> {
 
@@ -38,9 +38,16 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
     static final String CONFLICT_HEADER = "x-dlt-reason";
     static final byte[] CONFLICT_VALUE = "INVOICE_COMPANY_CONFLICT".getBytes(StandardCharsets.UTF_8);
     static final byte[] EXPIRED_VALUE = "EXPIRED_INVOICE_TIMESTAMP".getBytes(StandardCharsets.UTF_8);
+    static final byte[] FUTURE_SKEW_VALUE = "FUTURE_TIMESTAMP_SKEW".getBytes(StandardCharsets.UTF_8);
+    static final long DEFAULT_MAX_FUTURE_SKEW_MS = 300_000L;
+    static final int DEFAULT_BLOOM_BUCKETS = 12;
+    static final int DEFAULT_BLOOM_WARMUP_MAX_KEYS = 2_000_000;
 
     private final long retentionMs;
     private final int bloomExpectedInsertions;
+    private final long maxFutureSkewMs;
+    private final int bloomBuckets;
+    private final int bloomWarmupMaxKeys;
     private final RewardMetrics metrics;
     private final DedupeLedger externalLedger;
 
@@ -59,8 +66,31 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
             RewardMetrics metrics,
             DedupeLedger externalLedger
     ) {
+        this(
+                retentionMs,
+                bloomExpectedInsertions,
+                DEFAULT_MAX_FUTURE_SKEW_MS,
+                DEFAULT_BLOOM_BUCKETS,
+                DEFAULT_BLOOM_WARMUP_MAX_KEYS,
+                metrics,
+                externalLedger
+        );
+    }
+
+    public DedupeProcessor(
+            long retentionMs,
+            int bloomExpectedInsertions,
+            long maxFutureSkewMs,
+            int bloomBuckets,
+            int bloomWarmupMaxKeys,
+            RewardMetrics metrics,
+            DedupeLedger externalLedger
+    ) {
         this.retentionMs = Math.max(1_000L, retentionMs);
         this.bloomExpectedInsertions = Math.max(1_024, bloomExpectedInsertions);
+        this.maxFutureSkewMs = Math.max(0L, maxFutureSkewMs);
+        this.bloomBuckets = Math.max(2, bloomBuckets);
+        this.bloomWarmupMaxKeys = Math.max(0, bloomWarmupMaxKeys);
         this.metrics = Objects.requireNonNull(metrics);
         this.externalLedger = externalLedger;
     }
@@ -75,17 +105,30 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
             return;
         }
         this.store = context.getStateStore(STORE);
-        this.seen = new TimeBucketedBloomFilter(bloomExpectedInsertions, retentionMs);
+        this.seen = new TimeBucketedBloomFilter(bloomExpectedInsertions, retentionMs, bloomBuckets);
 
+        int warmed = 0;
+        boolean truncated = false;
         try (KeyValueIterator<Windowed<String>, String> iterator = store.all()) {
             while (iterator.hasNext()) {
+                if (warmed >= bloomWarmupMaxKeys) {
+                    truncated = true;
+                    break;
+                }
                 KeyValue<Windowed<String>, String> entry = iterator.next();
                 long ts = entry.key.window().start();
                 if (ts > maxObservedTimestamp) {
                     maxObservedTimestamp = ts;
                 }
                 seen.add(entry.key.key(), ts);
+                warmed++;
             }
+        }
+        if (truncated) {
+            long fallbackWatermark = Math.max(maxObservedTimestamp, currentSystemTimeMsSafe() + maxFutureSkewMs);
+            seen.markWarmupTruncated(fallbackWatermark);
+            log.info("Bounded Bloom warmup stopped at {} keys; falling back to RocksDB until cutoff > {}",
+                    warmed, fallbackWatermark);
         }
     }
 
@@ -97,7 +140,22 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
             return;
         }
 
-        long eventTs = Math.max(0L, record.timestamp());
+        long rawTs = record.timestamp();
+        long systemNowMs = currentSystemTimeMsSafe();
+        if (rawTs > systemNowMs + maxFutureSkewMs) {
+            metrics.recordDedupeFutureSkew();
+            log.warn(
+                    "Future-skewed invoice rejected before state mutation: invoiceId={} eventTs={} systemNowMs={} maxFutureSkewMs={}",
+                    invoiceId,
+                    rawTs,
+                    systemNowMs,
+                    maxFutureSkewMs
+            );
+            forwardToDlt(record, FUTURE_SKEW_VALUE);
+            return;
+        }
+
+        long eventTs = Math.max(0L, rawTs);
         if (eventTs > maxObservedTimestamp) {
             maxObservedTimestamp = eventTs;
         }
@@ -173,7 +231,9 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
                 context.forward(record, RewardTopology.REKEY_BY_COMPANY);
                 externalLedger.markEmitted(invoiceId, sourceId, Instant.now());
             }
-            case DUPLICATE_EMITTED, IN_FLIGHT_CLAIMED_BY_OTHER -> metrics.recordDedupeDuplicate();
+            case DUPLICATE_EMITTED -> metrics.recordDedupeDuplicate();
+            case IN_FLIGHT_CLAIMED_BY_OTHER -> throw new IllegalStateException(
+                    "Invoice " + invoiceId + " is currently claimed in-flight by another processor");
             case CONFLICT -> {
                 metrics.recordDedupeConflict();
                 log.warn(
@@ -184,6 +244,14 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
                 );
                 forwardToDlt(record, CONFLICT_VALUE);
             }
+        }
+    }
+
+    private long currentSystemTimeMsSafe() {
+        try {
+            return context.currentSystemTimeMs();
+        } catch (IllegalStateException | UnsupportedOperationException ignored) {
+            return System.currentTimeMillis();
         }
     }
 
@@ -227,33 +295,46 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
     }
 
     /**
-     * Three-bucket time-partitioned Bloom filter with 64-bit FNV-1a character hashing and
-     * count-saturation fallback. Guarantees zero false negatives over the full retention window
-     * even under non-chronological RocksDB restores or insertion spikes exceeding sizing hints.
+     * Multi-bucket time-partitioned Bloom filter with 64-bit FNV-1a character hashing,
+     * bounded-warmup fallback watermark, and per-bucket saturation fallback. Guarantees zero
+     * false negatives over the full retention window while letting saturated buckets roll off smoothly.
      */
     private static final class TimeBucketedBloomFilter {
 
-        private static final int BUCKET_COUNT = 3;
         private static final long MAX_BITS_PER_BUCKET = 1L << 29;
 
+        private final int bucketCount;
         private final long bucketMs;
         private final int bitMask;
         private final int maxSafeInsertions;
-        private final BloomBucket[] buckets = new BloomBucket[BUCKET_COUNT];
+        private final BloomBucket[] buckets;
         private long highestBucketId = Long.MIN_VALUE;
+        private long warmupTruncatedWatermark = Long.MIN_VALUE;
 
-        TimeBucketedBloomFilter(int expectedInsertionsPerGen, long retentionMs) {
-            this.bucketMs = Math.max(1L, (retentionMs + 1L) / 2L);
-            long rawBits = Math.max(1024L, (long) expectedInsertionsPerGen * 10L);
+        TimeBucketedBloomFilter(int expectedInsertions, long retentionMs, int bucketCount) {
+            this.bucketCount = Math.max(2, bucketCount);
+            this.bucketMs = Math.max(1L, (retentionMs + (this.bucketCount - 2L)) / (this.bucketCount - 1L));
+            long expectedPerBucket = Math.max(
+                    1_024L,
+                    (long) Math.ceil((double) expectedInsertions / (this.bucketCount - 1L))
+            );
+            long rawBits = Math.max(1024L, expectedPerBucket * 10L);
             long capacity = Long.highestOneBit(rawBits - 1L) << 1;
             if (capacity <= 0L || capacity > MAX_BITS_PER_BUCKET) {
                 capacity = MAX_BITS_PER_BUCKET;
             }
             this.bitMask = (int) (capacity - 1L);
             int wordCount = (int) (capacity >>> 6);
-            this.maxSafeInsertions = (int) Math.min(Integer.MAX_VALUE, Math.max(1_024L, (long) expectedInsertionsPerGen * 2L));
-            for (int i = 0; i < BUCKET_COUNT; i++) {
-                buckets[i] = new BloomBucket(wordCount);
+            this.maxSafeInsertions = (int) Math.min(Integer.MAX_VALUE, Math.max(2_048L, expectedPerBucket * 2L));
+            this.buckets = new BloomBucket[this.bucketCount];
+            for (int i = 0; i < this.bucketCount; i++) {
+                this.buckets[i] = new BloomBucket(wordCount);
+            }
+        }
+
+        void markWarmupTruncated(long fallbackWatermark) {
+            if (fallbackWatermark > this.warmupTruncatedWatermark) {
+                this.warmupTruncatedWatermark = fallbackWatermark;
             }
         }
 
@@ -262,7 +343,7 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
             if (targetBucketId > highestBucketId) {
                 highestBucketId = targetBucketId;
             }
-            long minRetainedBucket = highestBucketId - (BUCKET_COUNT - 1);
+            long minRetainedBucket = highestBucketId - (bucketCount - 1L);
             if (targetBucketId < minRetainedBucket) {
                 return;
             }
@@ -285,6 +366,9 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
         }
 
         boolean mightContain(String key, long cutoffTs) {
+            if (warmupTruncatedWatermark != Long.MIN_VALUE && cutoffTs <= warmupTruncatedWatermark) {
+                return true;
+            }
             if (highestBucketId == Long.MIN_VALUE) {
                 return false;
             }

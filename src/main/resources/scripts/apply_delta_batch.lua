@@ -1,12 +1,14 @@
 -- KEYS[1]: leaderboard ZSET
 -- KEYS[2]: per-partition PENDING marker key
 -- KEYS[3]: per-partition offset checkpoint key
--- KEYS[4..3+bucketCount]: time-bucketed processed-delta Sets
+-- KEYS[4]: rebuild-lock fencing key
+-- KEYS[5..4+bucketCount]: time-bucketed processed-delta Sets
 --
 -- ARGV[1]: markerTtlSeconds
 -- ARGV[2]: bucketCount (B >= 1)
 -- ARGV[3]: batchMaxOffset (-1 if offsets are not tracked)
--- ARGV[4 + i*5 ..]: (offset, deltaId, companyId, points, bucketIndex)
+-- ARGV[4]: lockToken ('' for normal projector batches; active lock token during rebuild)
+-- ARGV[5 + i*5 ..]: (offset, deltaId, companyId, points, bucketIndex)
 
 local markerTtl = tonumber(ARGV[1])
 if not markerTtl or markerTtl <= 0 then
@@ -19,6 +21,15 @@ if not bucketCount or bucketCount < 1 then
 end
 
 local batchMaxOffset = tonumber(ARGV[3]) or -1
+local lockToken = ARGV[4] or ''
+local activeLockToken = redis.call('GET', KEYS[4])
+if activeLockToken then
+    if activeLockToken ~= lockToken then
+        return redis.error_reply('rebuild in progress')
+    end
+elseif lockToken ~= '' then
+    return redis.error_reply('rebuild lock lost')
+end
 
 local function advanceCheckpoint(checkpointKey, maxOffset, lastOffset, ttl)
     if maxOffset >= 0 and (lastOffset == nil or maxOffset > lastOffset) then
@@ -98,7 +109,7 @@ local seen = {}
 local byBucket = {}
 local hasCandidate = false
 
-for index = 4, #ARGV, 5 do
+for index = 5, #ARGV, 5 do
     local offset = tonumber(ARGV[index])
     local deltaId = ARGV[index + 1]
     local points = tonumber(ARGV[index + 3])
@@ -138,7 +149,7 @@ local newIdsByBucket = {}
 for bucketIdx = 1, bucketCount do
     local candidateList = byBucket[bucketIdx]
     if candidateList then
-        local bucketKey = KEYS[3 + bucketIdx]
+        local bucketKey = KEYS[4 + bucketIdx]
         for startIndex = 1, #candidateList, 1000 do
             local chunkIds = {}
             for index = startIndex, math.min(startIndex + 999, #candidateList) do
@@ -193,7 +204,7 @@ for bucketIdx = 1, bucketCount do
     local ids = newIdsByBucket[bucketIdx]
     if ids and #ids > 0 then
         bucketPayloads[#bucketPayloads + 1] = {
-            key = KEYS[3 + bucketIdx],
+            key = KEYS[4 + bucketIdx],
             ids = ids
         }
     end

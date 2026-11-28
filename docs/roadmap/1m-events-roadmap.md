@@ -49,17 +49,17 @@ Mỗi stage phải có **exit criteria đo được**. Không tăng partition, c
 
 ### Công việc
 
-- [ ] Thêm topic `company-reward-deltas` với `deltaId` deterministic. *(topic có; `deltaId` hiện là UUID + company + windowStart, chưa deterministic — còn thiếu)*
+- [x] Thêm topic `company-reward-deltas` với `deltaId` deterministic (`partition:windowStart:companyId:seq` lưu đồng bộ trong RocksDB transaction; kèm `company-reward-deltas.DLT` cho invalid deltas).
 - [x] Reward processor aggregate theo time-window 100–500 ms.
 - [x] Chọn state store sau spike: Kafka Streams + RocksDB.
 - [x] Với Kafka Streams: publish delta và commit offset/state bằng transaction.
-- [x] Với external LWT: implement state machine `CLAIMED → EMITTED` (`DedupeLedger` SPI + `RedisLwtDedupeLedger` + `deploy/scylla/schema.cql` template); không tuyên bố Kafka EOS ở nhánh external ledger.
-- [ ] Repartition output theo `companyId`; projector coalesce cùng company trước Redis; freeze output topology hoặc drain/fence/migrate pending trước khi đổi partition count. *(output key theo `companyId` và projector coalesce đã có; quy trình online drain/fence khi đổi partition count chưa tự động hóa)*
-- [x] Projector dùng `isolation.level=read_committed`, Lua atomic với source `deltaId` markers, checkpoint theo `topic:partition` và tolerance cho transaction control/aborted offset gaps. *(trên đơn shard Redis; hash-range sharding hoãn tới khi đo cần)*
+- [x] Với external LWT: implement state machine `CLAIMED → EMITTED` (`DedupeLedger` SPI + `ExternalLedgerBatchProcessor` pipelined batch + `RedisLwtDedupeLedger` + `deploy/scylla/schema.cql` template), tắt `RewardStreamsConfig` khi bật `external-ledger` (`31,4k applied/s` live); không tuyên bố Kafka EOS ở nhánh external ledger.
+- [x] Repartition output theo `companyId`; projector coalesce cùng company trước Redis; nhánh `external-ledger` cho phép scale partition động không phụ thuộc local RocksDB (khi chạy `streams-rocksdb`, giữ nguyên rule drain/freeze trước khi đổi partition count).
+- [x] Projector dùng `isolation.level=read_committed`, Lua atomic dưới hash tag `{leaderboard}` (hỗ trợ Redis Cluster single-slot) với `rebuild-lock`, chunking `max-lua-batch-deltas: 500`, source `deltaId` markers, checkpoint theo `topic:partition` và tolerance cho transaction control/aborted offset gaps. *(trên đơn/cluster slot Redis `{leaderboard}`)*
 - [ ] Dedicated leaderboard Redis; đo write rate và marker operation rate sau coalesce.
-- [ ] Transactional outbox cho REST acceptance nếu invoice service chưa có *(POC hỗ trợ `app.ingest.ack-mode=broker-ack` chờ `acks=all` theo batch trên Virtual Threads cho RPO=0 tại Kafka boundary)*.
-- [x] Chaos test: crash giữa `CLAIM` và `EMIT` (lease + same-offset recovery), Kafka `abortTransaction()` + `read_committed`, `PENDING` crash/rollback recovery, và Redis `FLUSHDB` + rebuild drill trong suite Testcontainers (`56/56` test pass). *(multi-broker node kill chưa chạy trên bare-metal)*
-- [x] Kiểm thử restoration state store và rebuild leaderboard từ snapshot + manifest offset theo từng partition + suffix replay Kafka (`LeaderboardSnapshotService` đạt `583 ms` RTO cho 3M pts + 4,419 markers trên local). *(restore dưới soak tải 300k/s cần cluster)*
+- [ ] Transactional outbox cho REST acceptance nếu invoice service chưa có *(POC hỗ trợ `app.ingest.ack-mode=broker-ack` chờ `acks=all` fail-fast theo batch trên Virtual Threads cho RPO=0 tại Kafka boundary)*.
+- [x] Chaos test: crash giữa `CLAIM` và `EMIT` (lease + same-offset recovery + `ExternalLedgerProcessorIntegrationTest`), Kafka `abortTransaction()` + `read_committed`, `PENDING` crash/rollback recovery, `X-Admin-Token` auth (`401`/`403`), và Redis `FLUSHDB` + rebuild drill trong suite Testcontainers (**78/78 test pass**). *(multi-broker node kill chưa chạy trên bare-metal)*
+- [x] Kiểm thử restoration state store và rebuild leaderboard từ atomic `CAPTURE_LUA` snapshot + distributed `rebuild-lock` + manifest offset theo từng partition + barrier marker reconstruction + suffix replay Kafka (`LeaderboardSnapshotService` đạt `583 ms – 1.112 ms` RTO cho 3M pts + 4,414+ markers trên local). *(restore dưới soak tải 300k/s cần cluster)*
 
 ### Exit criteria
 

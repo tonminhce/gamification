@@ -19,6 +19,33 @@ groups:
           summary: "REST ingress circuit breaker rejected requests"
           description: "Kafka broker latency/failures tripped PublishCircuitBreaker to OPEN."
 
+      - alert: GamificationOverload503RateHigh
+        expr: rate(gamification_invoice_rejected_overload_total[1m]) > 50
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High 503 overload shedding rate on REST ingress"
+          description: "In-flight semaphore capacity saturated; clients are receiving 503 Retry-After."
+
+      - alert: GamificationProjectorFailures
+        expr: increase(gamification_projector_failed_total[1m]) > 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Leaderboard projector retry failures detected"
+          description: "Kafka listener error handler is retrying failed Redis or external-ledger batches."
+
+      - alert: GamificationProjectorInvalidDeltas
+        expr: increase(gamification_projector_deltas_invalid_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Invalid reward deltas routed to DLT"
+          description: "Malformed or non-positive CompanyRewardDelta records arrived on company-reward-deltas."
+
       - alert: GamificationProjectorApplyLatencyHigh
         expr: histogram_quantile(0.95, sum(rate(gamification_projector_apply_latency_seconds_bucket[1m])) by (le)) > 0.010
         for: 2m
@@ -28,6 +55,15 @@ groups:
           summary: "Redis Lua projector batch P95 exceeds 10ms"
           description: "Hot ZSET or Redis CPU contention degraded batch apply latency."
 
+      - alert: GamificationLeaderboardReadLatencyHigh
+        expr: histogram_quantile(0.95, sum(rate(gamification_leaderboard_read_latency_seconds_bucket[1m])) by (le)) > 0.005
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Leaderboard read API P95 exceeds 5ms SLO"
+          description: "Leaderboard top/summary/rank reads breached the 5ms P95 latency SLO."
+
       - alert: GamificationInvoiceConflictSpike
         expr: rate(gamification_streams_dedupe_conflict_total[5m]) > 1
         for: 2m
@@ -36,3 +72,30 @@ groups:
         annotations:
           summary: "Elevated invoice-company conflicts routed to DLT"
           description: "Duplicate invoiceIds arriving with mismatched companyId."
+
+      - alert: GamificationDedupeFutureSkewSpike
+        expr: increase(gamification_streams_dedupe_future_skew_total[1m]) > 0
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Future-timestamp skewed invoices quarantined"
+          description: "Records exceeding max-future-skew-ms were rejected before mutating dedupe watermarks."
+
+      - alert: GamificationStreamsErrorState
+        expr: max(gamification_streams_error) > 0
+        for: 15s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Kafka Streams instance entered ERROR state"
+          description: "Streams processing halted due to fatal/uncaught error; check pod logs and liveness."
+
+      - alert: GamificationSnapshotAgeHigh
+        expr: max(gamification_snapshot_age_seconds) > 900
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Latest leaderboard DR snapshot older than 15 minutes"
+          description: "Snapshot capture cadence exceeded RPO target; verify SnapshotController cron."

@@ -3,7 +3,9 @@ package com.vnpt.einvoice.gamification.streams;
 import com.vnpt.einvoice.gamification.config.HighThroughputRocksDBConfig;
 import com.vnpt.einvoice.gamification.event.CompanyRewardDelta;
 import com.vnpt.einvoice.gamification.event.InvoiceIssuedEvent;
+import com.vnpt.einvoice.gamification.ledger.DedupeLedger;
 import com.vnpt.einvoice.gamification.metrics.RewardMetrics;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.apache.kafka.common.serialization.Serdes;
 import org.apache.kafka.streams.StreamsConfig;
 import org.apache.kafka.streams.TestInputTopic;
@@ -30,6 +32,10 @@ import java.util.Properties;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class RewardTopologyTest {
 
@@ -230,6 +236,7 @@ class RewardTopologyTest {
         windowStore1.init(windowCtx1.getStateStoreContext(), windowStore1);
         dedupeCtx1.addStateStore(dedupeStore1);
         windowCtx1.addStateStore(windowStore1);
+        dedupeCtx1.setCurrentSystemTimeMs(t0);
 
         DedupeProcessor dedupe1 = new DedupeProcessor(86_400_000L, 10_000, RewardMetrics.noop());
         WindowAggregatorProcessor window1 = new WindowAggregatorProcessor(500L, 100L, RewardMetrics.noop());
@@ -278,6 +285,7 @@ class RewardTopologyTest {
             windowStore2.init(windowCtx2.getStateStoreContext(), windowStore2);
             dedupeCtx2.addStateStore(dedupeStore2);
             windowCtx2.addStateStore(windowStore2);
+            dedupeCtx2.setCurrentSystemTimeMs(t0 + 1_000L);
 
             DedupeProcessor dedupe2 = new DedupeProcessor(86_400_000L, 10_000, RewardMetrics.noop());
             WindowAggregatorProcessor window2 = new WindowAggregatorProcessor(500L, 100L, RewardMetrics.noop());
@@ -302,6 +310,200 @@ class RewardTopologyTest {
             dedupeStore2.close();
             windowStore2.close();
         }
+    }
+
+    @Test
+    void futureTimestampSkewQuarantinesToDltWithoutPoisoningWatermark() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        RewardMetrics metrics = new RewardMetrics(registry);
+        Properties properties = new Properties();
+        properties.put(StreamsConfig.APPLICATION_ID_CONFIG, "future-skew-test");
+        properties.put(StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, "dummy:9092");
+        properties.put(StreamsConfig.STATE_DIR_CONFIG, stateDir.toString());
+        properties.put(StreamsConfig.DEFAULT_KEY_SERDE_CLASS_CONFIG, Serdes.StringSerde.class);
+        properties.put(StreamsConfig.DEFAULT_VALUE_SERDE_CLASS_CONFIG, Serdes.StringSerde.class);
+
+        try (TopologyTestDriver driver = new TopologyTestDriver(
+                RewardTopology.build(
+                        "invoice-events",
+                        "company-reward-deltas",
+                        "invoice-events.DLT",
+                        10_000L,
+                        10_000,
+                        300_000L,
+                        12,
+                        2_000_000,
+                        500L,
+                        100L,
+                        metrics,
+                        null
+                ),
+                properties,
+                BASE_TIME
+        )) {
+            TestInputTopic<String, InvoiceIssuedEvent> input = inputTopic(driver);
+            TestOutputTopic<String, CompanyRewardDelta> output = deltaTopic(driver);
+            TestOutputTopic<String, InvoiceIssuedEvent> dlt = dltTopic(driver);
+
+            // Send record 10 minutes into the future (> 5 min maxFutureSkewMs)
+            Instant skewedTs = BASE_TIME.plus(Duration.ofMinutes(10));
+            input.pipeInput("INV-FUTURE", event("INV-FUTURE", "CO-SKEW", skewedTs), skewedTs);
+
+            // Subsequent legitimate record at BASE_TIME + 1s must NOT be falsely expired by a poisoned watermark
+            Instant validTs = BASE_TIME.plusSeconds(1);
+            input.pipeInput("INV-NORMAL", event("INV-NORMAL", "CO-OK", validTs), validTs);
+
+            driver.advanceWallClockTime(Duration.ofSeconds(2));
+
+            List<TestRecord<String, InvoiceIssuedEvent>> dltRecords = dlt.readRecordsToList();
+            assertEquals(1, dltRecords.size());
+            assertEquals("INV-FUTURE", dltRecords.getFirst().key());
+            assertEquals(
+                    "FUTURE_TIMESTAMP_SKEW",
+                    new String(dltRecords.getFirst().headers().lastHeader(DedupeProcessor.CONFLICT_HEADER).value(), StandardCharsets.UTF_8)
+            );
+            assertEquals(1.0, registry.counter("gamification.streams.dedupe.future_skew").count());
+
+            List<CompanyRewardDelta> deltas = output.readValuesToList();
+            assertEquals(0L, pointsFor(deltas, "CO-SKEW"));
+            assertEquals(10L, pointsFor(deltas, "CO-OK"));
+        }
+    }
+
+    @Test
+    void rejectsTombstonesNullOccurredAtAndUnsafeIdentifiersToDlt() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        RewardMetrics metrics = new RewardMetrics(registry);
+        Properties properties = new Properties();
+        properties.put(StreamsConfig.APPLICATION_ID_CONFIG, "invalid-records-test");
+        properties.put(StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, "dummy:9092");
+        properties.put(StreamsConfig.STATE_DIR_CONFIG, stateDir.toString());
+        properties.put(StreamsConfig.DEFAULT_KEY_SERDE_CLASS_CONFIG, Serdes.StringSerde.class);
+        properties.put(StreamsConfig.DEFAULT_VALUE_SERDE_CLASS_CONFIG, Serdes.StringSerde.class);
+
+        try (TopologyTestDriver driver = new TopologyTestDriver(
+                RewardTopology.build(
+                        "invoice-events",
+                        "company-reward-deltas",
+                        "invoice-events.DLT",
+                        86_400_000L,
+                        10_000,
+                        500L,
+                        100L,
+                        metrics
+                ),
+                properties,
+                BASE_TIME
+        )) {
+            TestInputTopic<String, InvoiceIssuedEvent> input = inputTopic(driver);
+            TestOutputTopic<String, CompanyRewardDelta> output = deltaTopic(driver);
+            TestOutputTopic<String, InvoiceIssuedEvent> dlt = dltTopic(driver);
+
+            // 1. Tombstone (null value)
+            input.pipeInput("INV-TOMBSTONE", null, BASE_TIME);
+            // 2. Null occurredAt
+            input.pipeInput("INV-NO-TS", new InvoiceIssuedEvent("e1", InvoiceIssuedEvent.TYPE, 1, "INV-NO-TS", "CO-1", null), BASE_TIME);
+            // 3. Unsafe characters in IDs
+            input.pipeInput("INV/BAD", event("INV/BAD", "CO-1", BASE_TIME), BASE_TIME);
+            input.pipeInput("INV-BAD-CO", event("INV-BAD-CO", "CO$1", BASE_TIME), BASE_TIME);
+            // 4. Oversized > 64 chars
+            String longId = "I".repeat(65);
+            input.pipeInput(longId, event(longId, "CO-1", BASE_TIME), BASE_TIME);
+            // 5. Valid record with allowed punctuation (., _, -)
+            input.pipeInput("INV_1.2-ok", event("INV_1.2-ok", "CO_1.2-ok", BASE_TIME), BASE_TIME);
+
+            driver.advanceWallClockTime(Duration.ofSeconds(1));
+
+            assertEquals(5, dlt.readKeyValuesToList().size());
+            assertEquals(5.0, registry.counter("gamification.streams.events.invalid").count());
+            List<CompanyRewardDelta> deltas = output.readValuesToList();
+            assertEquals(1, deltas.size());
+            assertEquals(10L, pointsFor(deltas, "CO_1.2-ok"));
+        }
+    }
+
+    @Test
+    void bloomWarmupMaxKeysTruncationStillDeduplicatesViaRocksDb() {
+        long t0 = BASE_TIME.toEpochMilli();
+        Properties props = new Properties();
+        props.put(StreamsConfig.APPLICATION_ID_CONFIG, "bounded-warmup-test");
+        props.put(StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, "dummy:9092");
+        props.put(StreamsConfig.STATE_DIR_CONFIG, stateDir.toString());
+
+        MockProcessorContext<String, InvoiceIssuedEvent> ctx1 =
+                new MockProcessorContext<>(props, new TaskId(0, 0), stateDir.toFile());
+        WindowStore<String, String> store1 = Stores.windowStoreBuilder(
+                        Stores.persistentWindowStore(
+                                DedupeProcessor.STORE, Duration.ofHours(24), Duration.ofHours(24), false),
+                        Serdes.String(),
+                        Serdes.String()
+                )
+                .withLoggingDisabled()
+                .build();
+        store1.init(ctx1.getStateStoreContext(), store1);
+        ctx1.addStateStore(store1);
+        ctx1.setCurrentSystemTimeMs(t0);
+
+        DedupeProcessor proc1 = new DedupeProcessor(86_400_000L, 10_000, RewardMetrics.noop());
+        proc1.init(ctx1);
+        for (int i = 0; i < 5; i++) {
+            String inv = "INV-CAP-" + i;
+            proc1.process(new Record<>(inv, event(inv, "CO-CAP", BASE_TIME.plusMillis(i)), t0 + i));
+        }
+        proc1.close();
+        store1.close();
+
+        // Reopen with bloomWarmupMaxKeys=2 so keys 2..4 are NOT warmed into Bloom
+        MockProcessorContext<String, InvoiceIssuedEvent> ctx2 =
+                new MockProcessorContext<>(props, new TaskId(0, 0), stateDir.toFile());
+        WindowStore<String, String> store2 = Stores.windowStoreBuilder(
+                        Stores.persistentWindowStore(
+                                DedupeProcessor.STORE, Duration.ofHours(24), Duration.ofHours(24), false),
+                        Serdes.String(),
+                        Serdes.String()
+                )
+                .withLoggingDisabled()
+                .build();
+        try {
+            store2.init(ctx2.getStateStoreContext(), store2);
+            ctx2.addStateStore(store2);
+            ctx2.setCurrentSystemTimeMs(t0 + 1_000L);
+
+            DedupeProcessor proc2 = new DedupeProcessor(
+                    86_400_000L, 10_000, 300_000L, 12, 2, RewardMetrics.noop(), null);
+            proc2.init(ctx2);
+
+            // Replay un-warmed key #4 -> must fall back to RocksDB and deduplicate cleanly (0 forwards)
+            proc2.process(new Record<>("INV-CAP-4", event("INV-CAP-4", "CO-CAP", BASE_TIME.plusSeconds(1)), t0 + 1_000L));
+            assertEquals(0, ctx2.forwarded().size());
+        } finally {
+            store2.close();
+        }
+    }
+
+    @Test
+    void externalLedgerInFlightClaimThrowsInsteadOfDroppingAsDuplicate() {
+        DedupeLedger ledger = mock(DedupeLedger.class);
+        when(ledger.claim(any(), any(), any(), any(), any()))
+                .thenReturn(new DedupeLedger.ClaimResult(DedupeLedger.ClaimStatus.IN_FLIGHT_CLAIMED_BY_OTHER, "CO-1"));
+
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        RewardMetrics metrics = new RewardMetrics(registry);
+        Properties props = new Properties();
+        props.put(StreamsConfig.APPLICATION_ID_CONFIG, "inflight-test");
+        props.put(StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, "dummy:9092");
+        MockProcessorContext<String, InvoiceIssuedEvent> ctx =
+                new MockProcessorContext<>(props, new TaskId(0, 0), stateDir.toFile());
+        ctx.setCurrentSystemTimeMs(BASE_TIME.toEpochMilli());
+
+        DedupeProcessor proc = new DedupeProcessor(86_400_000L, 10_000, metrics, ledger);
+        proc.init(ctx);
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> proc.process(new Record<>("INV-INFLIGHT", event("INV-INFLIGHT", "CO-1", BASE_TIME), BASE_TIME.toEpochMilli()))
+        );
+        assertEquals(0.0, registry.counter("gamification.streams.dedupe.duplicate").count());
     }
 
     private TopologyTestDriver createDriver(long retentionMs, int bloomExpected) {

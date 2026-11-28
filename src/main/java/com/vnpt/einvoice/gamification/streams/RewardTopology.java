@@ -1,6 +1,7 @@
 package com.vnpt.einvoice.gamification.streams;
 
 import com.vnpt.einvoice.gamification.event.CompanyRewardDelta;
+import com.vnpt.einvoice.gamification.event.EventValidation;
 import com.vnpt.einvoice.gamification.event.InvoiceIssuedEvent;
 import com.vnpt.einvoice.gamification.ledger.DedupeLedger;
 import com.vnpt.einvoice.gamification.metrics.RewardMetrics;
@@ -78,6 +79,37 @@ public final class RewardTopology {
             RewardMetrics metrics,
             DedupeLedger externalLedger
     ) {
+        return build(
+                sourceTopic,
+                deltaTopic,
+                dltTopic,
+                dedupeRetentionMs,
+                bloomExpectedInsertions,
+                DedupeProcessor.DEFAULT_MAX_FUTURE_SKEW_MS,
+                DedupeProcessor.DEFAULT_BLOOM_BUCKETS,
+                DedupeProcessor.DEFAULT_BLOOM_WARMUP_MAX_KEYS,
+                windowSizeMs,
+                punctuationMs,
+                metrics,
+                externalLedger
+        );
+    }
+
+    public static Topology build(
+            String sourceTopic,
+            String deltaTopic,
+            String dltTopic,
+            long dedupeRetentionMs,
+            int bloomExpectedInsertions,
+            long maxFutureSkewMs,
+            int bloomBuckets,
+            int bloomWarmupMaxKeys,
+            long windowSizeMs,
+            long punctuationMs,
+            RewardMetrics metrics,
+            DedupeLedger externalLedger
+    ) {
+        RewardMetrics effectiveMetrics = metrics != null ? metrics : RewardMetrics.noop();
         JsonMapper mapper = JsonMapper.builder().build();
         JacksonJsonSerde<InvoiceIssuedEvent> invoiceSerde =
                 new JacksonJsonSerde<>(InvoiceIssuedEvent.class, mapper).noTypeInfo();
@@ -114,18 +146,21 @@ public final class RewardTopology {
 
         source.split()
                 .branch(
-                        (key, event) -> event != null && !validRecord(key, event),
-                        Branched.withConsumer(invalid ->
-                                invalid.to(dltTopic, Produced.with(Serdes.String(), invoiceSerde)))
+                        (key, event) -> !EventValidation.isValidInvoiceEvent(key, event),
+                        Branched.withConsumer(invalid -> invalid
+                                .peek((key, event) -> effectiveMetrics.recordInvalidEvent())
+                                .to(dltTopic, Produced.with(Serdes.String(), invoiceSerde)))
                 )
-                .branch(
-                        RewardTopology::validRecord,
+                .defaultBranch(
                         Branched.withConsumer(validEvents -> validEvents
                                 .process(
                                         () -> new DedupeProcessor(
                                                 effectiveRetentionMs,
                                                 bloomExpectedInsertions,
-                                                metrics,
+                                                maxFutureSkewMs,
+                                                bloomBuckets,
+                                                bloomWarmupMaxKeys,
+                                                effectiveMetrics,
                                                 externalLedger
                                         ),
                                         Named.as(DEDUPE_PROCESSOR),
@@ -136,7 +171,7 @@ public final class RewardTopology {
                                         () -> new WindowAggregatorProcessor(
                                                 windowSizeMs,
                                                 punctuationMs,
-                                                metrics
+                                                effectiveMetrics
                                         ),
                                         Named.as(AGGREGATOR_PROCESSOR),
                                         WindowAggregatorProcessor.STORE
@@ -154,17 +189,5 @@ public final class RewardTopology {
                 DEDUPE_PROCESSOR
         );
         return topology;
-    }
-
-    private static boolean validRecord(String key, InvoiceIssuedEvent event) {
-        return event != null
-                && InvoiceIssuedEvent.TYPE.equals(event.eventType())
-                && event.schemaVersion() == InvoiceIssuedEvent.SCHEMA_VERSION
-                && event.invoiceId() != null
-                && !event.invoiceId().isBlank()
-                && event.companyId() != null
-                && !event.companyId().isBlank()
-                && key != null
-                && key.equals(event.invoiceId());
     }
 }

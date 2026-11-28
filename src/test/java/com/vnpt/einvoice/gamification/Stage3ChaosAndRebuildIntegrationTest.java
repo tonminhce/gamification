@@ -6,8 +6,11 @@ import com.vnpt.einvoice.gamification.event.CompanyRewardDelta;
 import com.vnpt.einvoice.gamification.event.InvoiceIssuedEvent;
 import com.vnpt.einvoice.gamification.invoice.InvoiceEventPublisher;
 import com.vnpt.einvoice.gamification.invoice.PublishCircuitBreaker;
+import com.vnpt.einvoice.gamification.leaderboard.LeaderboardApplyService;
+import com.vnpt.einvoice.gamification.leaderboard.LeaderboardKeyspace;
 import com.vnpt.einvoice.gamification.metrics.RewardMetrics;
 import com.vnpt.einvoice.gamification.snapshot.LeaderboardSnapshot;
+import com.vnpt.einvoice.gamification.snapshot.LeaderboardSnapshotService;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
@@ -36,9 +39,13 @@ import java.net.http.HttpResponse;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -48,6 +55,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class Stage3ChaosAndRebuildIntegrationTest {
+
+    private static final String ADMIN_TOKEN = "test-stage3-admin-secret";
 
     @Container
     static KafkaContainer kafka = new KafkaContainer("apache/kafka:4.4.0");
@@ -74,7 +83,8 @@ class Stage3ChaosAndRebuildIntegrationTest {
         registry.add("app.streams.commit-interval-ms", () -> 100);
         registry.add("app.window.size-ms", () -> 150);
         registry.add("app.window.punctuation-ms", () -> 50);
-        registry.add("app.leaderboard.top-cache-ttl-ms", () -> 0);
+        registry.add("app.leaderboard.top-cache-ttl-ms", () -> 5_000);
+        registry.add("app.admin.token", () -> ADMIN_TOKEN);
     }
 
     @LocalServerPort
@@ -87,13 +97,33 @@ class Stage3ChaosAndRebuildIntegrationTest {
     KafkaTemplate<String, InvoiceIssuedEvent> kafkaTemplate;
 
     @Autowired
+    KafkaTemplate<String, CompanyRewardDelta> deltaKafkaTemplate;
+
+    @Autowired
     RewardMetrics rewardMetrics;
+
+    @Autowired
+    LeaderboardKeyspace keyspace;
+
+    @Autowired
+    LeaderboardSnapshotService snapshotService;
+
+    @Autowired
+    LeaderboardApplyService applyService;
 
     private final HttpClient http = HttpClient.newHttpClient();
     private final JsonMapper mapper = JsonMapper.builder().build();
 
     @Test
-    void snapshotAndKafkaRebuildRecoversDisasterWipeAndIgnoresAbortedTransactions() throws Exception {
+    void snapshotAndKafkaRebuildRecoversDisasterWipeEnforcesAdminAuthAndReconstructsBarrierMarkers() throws Exception {
+        // 0. Verify admin token enforcement on all snapshot endpoints
+        assertEquals(401, postEmpty("/api/admin/snapshots", null).statusCode());
+        assertEquals(403, postEmpty("/api/admin/snapshots", "wrong-token").statusCode());
+        assertEquals(401, getRaw("/api/admin/snapshots/latest", null).statusCode());
+        assertEquals(403, getRaw("/api/admin/snapshots/latest", "wrong-token").statusCode());
+        assertEquals(401, postEmpty("/api/admin/snapshots/rebuild?cold=true", null).statusCode());
+        assertEquals(403, postEmpty("/api/admin/snapshots/rebuild?cold=true", "wrong-token").statusCode());
+
         // 1. Ingest initial batch before snapshot barrier
         assertEquals(202, postJson("/api/invoices/batch", Map.of("invoices", List.of(
                 Map.of("invoiceId", "S3-B1-1", "companyId", "SNAP-CO-1"),
@@ -103,15 +133,24 @@ class Stage3ChaosAndRebuildIntegrationTest {
         waitForPoints("SNAP-CO-1", 20L);
         waitForPoints("SNAP-CO-2", 10L);
 
-        // 2. Capture consistent ZSET + per-partition offset manifest snapshot
-        HttpResponse<String> snapResp = postEmpty("/api/admin/snapshots");
+        long todayBucket = Instant.now().getEpochSecond() / 86_400L;
+        Set<String> preSnapshotDeltaIds =
+                redisTemplate.opsForSet().members(keyspace.processedDeltaBucketKey(todayBucket));
+        assertNotNull(preSnapshotDeltaIds);
+        assertTrue(!preSnapshotDeltaIds.isEmpty(), "Expected pre-snapshot delta markers in Redis");
+        String preSnapshotDeltaId = preSnapshotDeltaIds.iterator().next();
+
+        // 2. Capture consistent ZSET + per-partition offset manifest snapshot with valid admin token
+        HttpResponse<String> snapResp = postEmpty("/api/admin/snapshots", ADMIN_TOKEN);
         assertEquals(200, snapResp.statusCode());
         LeaderboardSnapshot.SnapshotMetadata snapshot =
                 mapper.readValue(snapResp.body(), LeaderboardSnapshot.SnapshotMetadata.class);
         assertEquals(30L, snapshot.totalPoints());
         assertEquals(2, snapshot.companyCount());
         assertTrue(snapshot.partitionOffsets().values().stream().anyMatch(offset -> offset >= 0L));
-        assertEquals(snapshot.snapshotId(), getJson("/api/admin/snapshots/latest").path("snapshotId").asString());
+        HttpResponse<String> latestResp = getRaw("/api/admin/snapshots/latest", ADMIN_TOKEN);
+        assertEquals(200, latestResp.statusCode());
+        assertEquals(snapshot.snapshotId(), mapper.readTree(latestResp.body()).path("snapshotId").asString());
 
         // Verify batched BROKER_ACK durability mode against real Kafka 4.4.0 broker acks=all
         InvoiceEventPublisher durablePublisher = new InvoiceEventPublisher(
@@ -136,7 +175,7 @@ class Stage3ChaosAndRebuildIntegrationTest {
         waitForPoints("COMMIT-AFTER-ABORT", 50L);
         assertEquals(0L, getJson("/api/companies/ABORTED-CO/points").path("points").asLong());
 
-        // 4. Ingest post-snapshot suffix invoices
+        // 4. Ingest post-snapshot suffix invoices and warm the 5-second top-N micro-cache
         assertEquals(202, postJson("/api/invoices/batch", Map.of("invoices", List.of(
                 Map.of("invoiceId", "S3-B2-1", "companyId", "SNAP-CO-1"),
                 Map.of("invoiceId", "S3-B2-2", "companyId", "SNAP-CO-3")
@@ -144,12 +183,17 @@ class Stage3ChaosAndRebuildIntegrationTest {
         waitForPoints("SNAP-CO-1", 30L);
         waitForPoints("SNAP-CO-3", 10L);
 
+        // Warm micro-cache before wipe (caches 120 total points across 4 companies for 5 seconds)
+        JsonNode preWipeTop = getJson("/api/leaderboard/top?limit=10");
+        assertEquals(4, preWipeTop.path("entries").size());
+
         // 5. Simulate total Redis disaster wipe (FLUSHDB)
         redisTemplate.getConnectionFactory().getConnection().serverCommands().flushDb();
         assertEquals(0L, getJson("/api/companies/SNAP-CO-1/points").path("points").asLong());
 
-        // 6. Execute snapshot + barrier Kafka suffix rebuild
-        HttpResponse<String> rebuildResp = postEmpty("/api/admin/snapshots/rebuild?snapshotId=" + snapshot.snapshotId());
+        // 6. Execute snapshot + barrier delta-marker reconstruction + Kafka suffix rebuild
+        HttpResponse<String> rebuildResp = postEmpty(
+                "/api/admin/snapshots/rebuild?snapshotId=" + snapshot.snapshotId(), ADMIN_TOKEN);
         assertEquals(200, rebuildResp.statusCode());
         LeaderboardSnapshot.RebuildReport report =
                 mapper.readValue(rebuildResp.body(), LeaderboardSnapshot.RebuildReport.class);
@@ -157,7 +201,23 @@ class Stage3ChaosAndRebuildIntegrationTest {
         assertEquals(snapshot.snapshotId(), report.snapshotId());
         assertEquals(false, report.coldReplayFromKafka());
         assertEquals(2, report.restoredCompanies());
+        assertTrue(report.restoredDeltaMarkers() >= 1,
+                "Expected barrier delta markers to be reconstructed from Kafka before suffix replay");
         assertEquals(120L, report.totalPointsAfterRebuild());
+
+        // Verify barrier delta marker was reconstructed in Redis and blocks re-emission at a brand-new offset
+        assertTrue(Boolean.TRUE.equals(redisTemplate.opsForSet().isMember(
+                keyspace.processedDeltaBucketKey(todayBucket), preSnapshotDeltaId)));
+        deltaKafkaTemplate.send("company-reward-deltas", "SNAP-CO-1", new CompanyRewardDelta(
+                preSnapshotDeltaId, "SNAP-CO-1", 9_990L, Instant.now().minusMillis(200), Instant.now(), 1)).get();
+
+        // Verify micro-cache invalidation + exact point recovery
+        JsonNode postRebuildTop = getJson("/api/leaderboard/top?limit=10");
+        long postRebuildTopSum = 0L;
+        for (JsonNode entry : postRebuildTop.path("entries")) {
+            postRebuildTopSum += entry.path("points").asLong();
+        }
+        assertEquals(120L, postRebuildTopSum);
 
         assertEquals(30L, getJson("/api/companies/SNAP-CO-1/points").path("points").asLong());
         assertEquals(30L, getJson("/api/companies/SNAP-CO-2/points").path("points").asLong());
@@ -172,9 +232,29 @@ class Stage3ChaosAndRebuildIntegrationTest {
         waitForPoints("SNAP-POST", 10L);
         assertEquals(30L, getJson("/api/companies/SNAP-CO-1/points").path("points").asLong());
 
-        // 8. Simulate full cold rebuild directly from Kafka topic retention (no snapshot used)
+        // 8. Concurrent snapshot capture under active Redis delta writes must remain self-consistent (no torn reads)
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            Future<?> writerFuture = pool.submit(() -> {
+                for (int i = 0; i < 20; i++) {
+                    applyService.applyDeltas(List.of(new CompanyRewardDelta(
+                            "CONC-D-" + i, "SNAP-CONC", 10L, Instant.now().minusMillis(100), Instant.now(), 1)),
+                            "conc-marker-0");
+                }
+            });
+            List<LeaderboardSnapshot.SnapshotMetadata> captures = new ArrayList<>();
+            for (int i = 0; i < 5; i++) {
+                captures.add(snapshotService.captureSnapshot());
+            }
+            writerFuture.get();
+            for (LeaderboardSnapshot.SnapshotMetadata meta : captures) {
+                assertTrue(meta.totalPoints() >= 130L);
+                assertEquals(0L, meta.totalPoints() % 10L);
+            }
+        }
+
+        // 9. Simulate full cold rebuild directly from Kafka topic retention (no snapshot used; excludes SNAP-CONC direct Redis write)
         redisTemplate.getConnectionFactory().getConnection().serverCommands().flushDb();
-        HttpResponse<String> coldResp = postEmpty("/api/admin/snapshots/rebuild?cold=true");
+        HttpResponse<String> coldResp = postEmpty("/api/admin/snapshots/rebuild?cold=true", ADMIN_TOKEN);
         assertEquals(200, coldResp.statusCode());
         LeaderboardSnapshot.RebuildReport coldReport =
                 mapper.readValue(coldResp.body(), LeaderboardSnapshot.RebuildReport.class);
@@ -183,6 +263,14 @@ class Stage3ChaosAndRebuildIntegrationTest {
         assertEquals(30L, getJson("/api/companies/SNAP-CO-1/points").path("points").asLong());
         assertEquals(10L, getJson("/api/companies/SNAP-POST/points").path("points").asLong());
         assertEquals(0L, getJson("/api/companies/ABORTED-CO/points").path("points").asLong());
+
+        // Warmed cache after cold rebuild must immediately show 130 total points (not pre-cold-rebuild SNAP-CONC!)
+        JsonNode postColdTop = getJson("/api/leaderboard/top?limit=10");
+        long postColdSum = 0L;
+        for (JsonNode entry : postColdTop.path("entries")) {
+            postColdSum += entry.path("points").asLong();
+        }
+        assertEquals(130L, postColdSum);
     }
 
     private void produceAbortedAndCommittedDeltas() throws Exception {
@@ -234,20 +322,28 @@ class Stage3ChaosAndRebuildIntegrationTest {
         return http.send(request, HttpResponse.BodyHandlers.ofString());
     }
 
-    private HttpResponse<String> postEmpty(String path) throws Exception {
-        HttpRequest request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + path))
+    private HttpResponse<String> postEmpty(String path, String adminToken) throws Exception {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create("http://localhost:" + port + path))
                 .timeout(Duration.ofSeconds(15))
-                .POST(HttpRequest.BodyPublishers.noBody())
-                .build();
-        return http.send(request, HttpResponse.BodyHandlers.ofString());
+                .POST(HttpRequest.BodyPublishers.noBody());
+        if (adminToken != null) {
+            builder.header("X-Admin-Token", adminToken);
+        }
+        return http.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private HttpResponse<String> getRaw(String path, String adminToken) throws Exception {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create("http://localhost:" + port + path))
+                .timeout(Duration.ofSeconds(5))
+                .GET();
+        if (adminToken != null) {
+            builder.header("X-Admin-Token", adminToken);
+        }
+        return http.send(builder.build(), HttpResponse.BodyHandlers.ofString());
     }
 
     private JsonNode getJson(String path) throws Exception {
-        HttpRequest request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + path))
-                .timeout(Duration.ofSeconds(5))
-                .GET()
-                .build();
-        HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> response = getRaw(path, null);
         assertEquals(200, response.statusCode(), "Unexpected status for GET " + path + ": " + response.body());
         return mapper.readTree(response.body());
     }

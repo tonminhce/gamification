@@ -13,8 +13,34 @@ public record LeaderboardSnapshot(
         Map<Integer, Long> partitionOffsets,
         List<SnapshotEntry> entries,
         long totalPoints,
-        Map<Long, List<String>> processedDeltaIdsByDay
+        Map<Long, List<String>> processedDeltaIdsByDay,
+        long markerHorizonMs
 ) {
+
+    public LeaderboardSnapshot(
+            String snapshotId,
+            Instant capturedAt,
+            String leaderboardKey,
+            String deltaTopic,
+            int partitionCount,
+            Map<Integer, Long> partitionOffsets,
+            List<SnapshotEntry> entries,
+            long totalPoints,
+            Map<Long, List<String>> processedDeltaIdsByDay
+    ) {
+        this(
+                snapshotId,
+                capturedAt,
+                leaderboardKey,
+                deltaTopic,
+                partitionCount,
+                partitionOffsets,
+                entries,
+                totalPoints,
+                processedDeltaIdsByDay,
+                0L
+        );
+    }
 
     public SnapshotMetadata metadata() {
         return new SnapshotMetadata(

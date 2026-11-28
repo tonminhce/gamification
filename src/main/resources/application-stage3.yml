@@ -1,4 +1,4 @@
-# Production Stage 3 profile (64 partitions, RF3, standby replicas, high-capacity tuning)
+# Production Stage 3 profile (64 partitions, RF3, minISR 2, standby replicas, high-capacity tuning)
 spring:
   kafka:
     producer:
@@ -6,26 +6,39 @@ spring:
       batch-size: 131072
       linger-ms: 5
       buffer-memory: 134217728
+      properties:
+        delivery.timeout.ms: 4500
+        request.timeout.ms: 2000
     consumer:
       max-poll-records: 5000
     listener:
       concurrency: 16
 
 app:
+  admin:
+    token: ${APP_ADMIN_TOKEN:stage3-admin-token-change-in-prod}
   kafka:
     partitions: ${APP_KAFKA_PARTITIONS:64}
+    delta-partitions: ${APP_KAFKA_DELTA_PARTITIONS:${APP_KAFKA_PARTITIONS:64}}
+    dlt-partitions: ${APP_KAFKA_DLT_PARTITIONS:4}
     replication-factor: ${APP_KAFKA_REPLICATION_FACTOR:3}
+    min-insync-replicas: ${APP_KAFKA_MIN_INSYNC_REPLICAS:2}
   streams:
     threads: ${APP_STREAMS_THREADS:8}
     standby-replicas: ${APP_STREAMS_STANDBY_REPLICAS:1}
     commit-interval-ms: 500
+    cache-max-bytes-mb: 64
     rocksdb-block-cache-mb: 512
     rocksdb-write-buffer-mb: 32
+    bloom-warmup-max-keys: 2000000
   dedupe:
     mode: ${APP_DEDUPE_MODE:streams-rocksdb}
     claim-lease-ms: 5000
     retention-ms: 86400000
+    max-future-skew-ms: 300000
     bloom-expected-insertions: 4000000
+    bloom-buckets: 12
+    external-batch-max-poll: 1000
   ingest:
     max-in-flight: 400000
     ack-mode: ${APP_INGEST_ACK_MODE:async}

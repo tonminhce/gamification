@@ -137,4 +137,123 @@ class PublishCircuitBreakerTest {
                 () -> publisher.publishBatch(List.of(new InvoiceSimulationRequest("INV-4", "CO-1"))));
         verifyNoMoreInteractions(kafkaTemplate);
     }
+
+    @Test
+    void epochIsolationPreventsStaleCompletionsFromCorruptingNewWindow() throws Exception {
+        PublishCircuitBreaker breaker = new PublishCircuitBreaker(true, 2, 80L, 1);
+
+        PublishCircuitBreaker.Permit staleClosedPermit = breaker.acquirePermission();
+        assertTrue(staleClosedPermit.allowed());
+        assertEquals(0L, staleClosedPermit.epoch());
+
+        breaker.recordFailure();
+        breaker.recordFailure();
+        assertEquals(PublishCircuitBreaker.State.OPEN, breaker.currentState());
+
+        Thread.sleep(100L);
+        PublishCircuitBreaker.Permit halfOpenProbe = breaker.acquirePermission();
+        assertTrue(halfOpenProbe.allowed());
+        assertEquals(PublishCircuitBreaker.State.HALF_OPEN, breaker.currentState());
+
+        // Stale failure from epoch 0 must NOT trip the active HALF_OPEN window (epoch 2)
+        breaker.recordFailure(staleClosedPermit.epoch());
+        assertEquals(PublishCircuitBreaker.State.HALF_OPEN, breaker.currentState());
+
+        breaker.recordSuccess(halfOpenProbe.epoch());
+        assertEquals(PublishCircuitBreaker.State.CLOSED, breaker.currentState());
+
+        // Stale failure from epoch 2 must NOT affect the newly closed epoch 3 window
+        breaker.recordFailure(halfOpenProbe.epoch());
+        assertEquals(PublishCircuitBreaker.State.CLOSED, breaker.currentState());
+    }
+
+    @Test
+    void slidingWindowTripsOnSustainedFailureRateEvenWithInterleavedSuccesses() {
+        PublishCircuitBreaker breaker = new PublishCircuitBreaker(true, 4, 5_000L, 1, 8, 50);
+
+        // 8 successes followed by 1 failure -> 1/8 = 12.5% -> stays CLOSED
+        for (int i = 0; i < 8; i++) {
+            breaker.recordSuccess();
+        }
+        breaker.recordFailure();
+        assertEquals(PublishCircuitBreaker.State.CLOSED, breaker.currentState());
+
+        // Interleaved S, F, S, F, F, F pushes failures to 4/8 (50%) -> trips OPEN despite interleaved successes
+        breaker.recordSuccess();
+        breaker.recordFailure();
+        breaker.recordSuccess();
+        breaker.recordFailure();
+        breaker.recordFailure();
+        assertEquals(PublishCircuitBreaker.State.OPEN, breaker.currentState());
+    }
+
+    @Test
+    void halfOpenDoesNotLeakProbeSlotsWhenSemaphoreSaturated() throws Exception {
+        CompletableFuture<SendResult<String, InvoiceIssuedEvent>> pendingInFlight = new CompletableFuture<>();
+        CompletableFuture<SendResult<String, InvoiceIssuedEvent>> failTrip =
+                CompletableFuture.failedFuture(new RuntimeException("broker fail"));
+        when(kafkaTemplate.send(eq("invoice-events"), any(), any()))
+                .thenReturn(pendingInFlight)
+                .thenReturn(failTrip)
+                .thenReturn(CompletableFuture.completedFuture(null));
+
+        PublishCircuitBreaker breaker = new PublishCircuitBreaker(true, 1, 80L, 1);
+        InvoiceEventPublisher publisher = new InvoiceEventPublisher(
+                kafkaTemplate,
+                "invoice-events",
+                2,
+                RewardMetrics.noop(),
+                breaker,
+                InvoiceEventPublisher.AckMode.ASYNC,
+                500L
+        );
+
+        // Holds 1 of 2 semaphore permits while request 2 trips circuit OPEN
+        publisher.publish(new InvoiceSimulationRequest("INV-HOLD", "CO-1"));
+        publisher.publish(new InvoiceSimulationRequest("INV-TRIP", "CO-1"));
+        assertEquals(PublishCircuitBreaker.State.OPEN, breaker.currentState());
+
+        // After cooldown, batch of 2 fails semaphore check BEFORE consuming the single HALF_OPEN probe slot
+        Thread.sleep(100L);
+        assertThrows(OverloadException.class, () -> publisher.publishBatch(List.of(
+                new InvoiceSimulationRequest("INV-OV-1", "CO-1"),
+                new InvoiceSimulationRequest("INV-OV-2", "CO-1")
+        )));
+        assertEquals(PublishCircuitBreaker.State.OPEN, breaker.currentState());
+
+        // Release in-flight permit and confirm HALF_OPEN probe executes and closes cleanly
+        pendingInFlight.complete(null);
+        InvoiceAcceptedResponse probe = publisher.publish(new InvoiceSimulationRequest("INV-PROBE", "CO-1"));
+        assertEquals("PUBLISHING", probe.status());
+        assertEquals(PublishCircuitBreaker.State.CLOSED, breaker.currentState());
+    }
+
+    @Test
+    void brokerAckBatchFailsFastWithoutWaitingFullTimeoutOnPartialError() {
+        CompletableFuture<SendResult<String, InvoiceIssuedEvent>> stalled = new CompletableFuture<>();
+        CompletableFuture<SendResult<String, InvoiceIssuedEvent>> immediateFail =
+                CompletableFuture.failedFuture(new RuntimeException("partition leader not available"));
+        when(kafkaTemplate.send(eq("invoice-events"), eq("INV-1"), any())).thenReturn(stalled);
+        when(kafkaTemplate.send(eq("invoice-events"), eq("INV-2"), any())).thenReturn(immediateFail);
+
+        InvoiceEventPublisher publisher = new InvoiceEventPublisher(
+                kafkaTemplate,
+                "invoice-events",
+                10,
+                RewardMetrics.noop(),
+                new PublishCircuitBreaker(true, 5, 5_000L, 1),
+                InvoiceEventPublisher.AckMode.BROKER_ACK,
+                30_000L
+        );
+
+        long startNanos = System.nanoTime();
+        assertThrows(EventPublishException.class, () -> publisher.publishBatch(List.of(
+                new InvoiceSimulationRequest("INV-1", "CO-1"),
+                new InvoiceSimulationRequest("INV-2", "CO-2")
+        )));
+        long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+        assertTrue(elapsedMs < 1_000L, "Expected fast failure on partial error, took " + elapsedMs + "ms");
+
+        stalled.complete(null);
+    }
 }

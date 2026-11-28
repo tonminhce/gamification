@@ -1,12 +1,15 @@
 package com.vnpt.einvoice.gamification.invoice;
 
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Low-overhead sliding failure circuit breaker protecting REST ingress from stalled Kafka brokers.
- * Fast path on healthy traffic incurs only volatile/atomic reads; sustained failures trip to
- * {@code OPEN} for a cooldown window and recover via bounded {@code HALF_OPEN} probes.
+ * Low-overhead sliding-window circuit breaker protecting REST ingress from stalled Kafka brokers.
+ *
+ * <p>Uses a single immutable {@link BreakerSnapshot} inside an {@link AtomicReference} with monotonic
+ * epochs so {@code HALF_OPEN} probe windows cannot leak slots or be corrupted by stale completions,
+ * paired with a bounded ring-buffer sliding window so interleaved successes cannot indefinitely mask
+ * sustained failure ratios.
  */
 public class PublishCircuitBreaker {
 
@@ -16,16 +19,27 @@ public class PublishCircuitBreaker {
         HALF_OPEN
     }
 
+    public record BreakerSnapshot(
+            State state,
+            long openedAtNanos,
+            long epoch,
+            int halfOpenInFlight,
+            int halfOpenSuccesses
+    ) {
+    }
+
+    public record Permit(boolean allowed, long epoch) {
+    }
+
+    private static final int DEFAULT_FAILURE_RATE_THRESHOLD_PCT = 50;
+
     private final boolean enabled;
     private final int failureThreshold;
     private final long openDurationNanos;
     private final int halfOpenMaxProbes;
-
-    private final AtomicReference<State> state = new AtomicReference<>(State.CLOSED);
-    private final AtomicInteger consecutiveFailures = new AtomicInteger();
-    private final AtomicInteger halfOpenInFlight = new AtomicInteger();
-    private final AtomicInteger halfOpenSuccesses = new AtomicInteger();
-    private volatile long openedAtNanos;
+    private final SlidingWindow window;
+    private final AtomicReference<BreakerSnapshot> snapshot =
+            new AtomicReference<>(new BreakerSnapshot(State.CLOSED, 0L, 0L, 0, 0));
 
     public PublishCircuitBreaker(
             boolean enabled,
@@ -33,84 +47,237 @@ public class PublishCircuitBreaker {
             long openDurationMs,
             int halfOpenMaxProbes
     ) {
+        this(
+                enabled,
+                failureThreshold,
+                openDurationMs,
+                halfOpenMaxProbes,
+                Math.max(1, failureThreshold) * 2,
+                DEFAULT_FAILURE_RATE_THRESHOLD_PCT
+        );
+    }
+
+    public PublishCircuitBreaker(
+            boolean enabled,
+            int failureThreshold,
+            long openDurationMs,
+            int halfOpenMaxProbes,
+            int slidingWindowSize,
+            int failureRateThresholdPct
+    ) {
         this.enabled = enabled;
         this.failureThreshold = Math.max(1, failureThreshold);
-        this.openDurationNanos = Math.max(100L, openDurationMs) * 1_000_000L;
+        this.openDurationNanos = Math.max(50L, openDurationMs) * 1_000_000L;
         this.halfOpenMaxProbes = Math.max(1, halfOpenMaxProbes);
+        int effectiveWindowSize = Math.max(this.failureThreshold, slidingWindowSize);
+        int effectiveRatePct = Math.max(1, Math.min(100, failureRateThresholdPct));
+        this.window = new SlidingWindow(effectiveWindowSize, this.failureThreshold, effectiveRatePct);
     }
 
     public static PublishCircuitBreaker noop() {
         return new PublishCircuitBreaker(false, 20, 5_000L, 5);
     }
 
-    public boolean allowRequest() {
+    public Permit acquirePermission() {
         if (!enabled) {
-            return true;
+            return new Permit(true, 0L);
         }
-        State current = state.get();
-        if (current == State.CLOSED) {
-            return true;
-        }
-        if (current == State.OPEN) {
-            if ((System.nanoTime() - openedAtNanos) < openDurationNanos) {
-                return false;
+        while (true) {
+            BreakerSnapshot snap = snapshot.get();
+            if (snap.state() == State.CLOSED) {
+                return new Permit(true, snap.epoch());
             }
-            if (state.compareAndSet(State.OPEN, State.HALF_OPEN)) {
-                halfOpenSuccesses.set(0);
-                halfOpenInFlight.set(1);
-                return true;
-            }
-            current = state.get();
-        }
-        if (current == State.HALF_OPEN) {
-            while (true) {
-                int inFlight = halfOpenInFlight.get();
-                if (inFlight >= halfOpenMaxProbes) {
-                    return false;
+            if (snap.state() == State.OPEN) {
+                if ((System.nanoTime() - snap.openedAtNanos()) < openDurationNanos) {
+                    return new Permit(false, snap.epoch());
                 }
-                if (halfOpenInFlight.compareAndSet(inFlight, inFlight + 1)) {
-                    return true;
+                long nextEpoch = snap.epoch() + 1L;
+                BreakerSnapshot next = new BreakerSnapshot(State.HALF_OPEN, snap.openedAtNanos(), nextEpoch, 1, 0);
+                if (snapshot.compareAndSet(snap, next)) {
+                    return new Permit(true, nextEpoch);
+                }
+                continue;
+            }
+            if (snap.state() == State.HALF_OPEN) {
+                if (snap.halfOpenInFlight() + snap.halfOpenSuccesses() >= halfOpenMaxProbes) {
+                    return new Permit(false, snap.epoch());
+                }
+                BreakerSnapshot next = new BreakerSnapshot(
+                        State.HALF_OPEN,
+                        snap.openedAtNanos(),
+                        snap.epoch(),
+                        snap.halfOpenInFlight() + 1,
+                        snap.halfOpenSuccesses()
+                );
+                if (snapshot.compareAndSet(snap, next)) {
+                    return new Permit(true, snap.epoch());
                 }
             }
         }
-        return true;
     }
 
-    public void recordSuccess() {
+    public boolean allowRequest() {
+        return acquirePermission().allowed();
+    }
+
+    public void releaseUnacquiredProbe(long epoch) {
         if (!enabled) {
             return;
         }
-        if (consecutiveFailures.get() != 0) {
-            consecutiveFailures.set(0);
+        while (true) {
+            BreakerSnapshot snap = snapshot.get();
+            if (snap.state() != State.HALF_OPEN || snap.epoch() != epoch) {
+                return;
+            }
+            BreakerSnapshot next = new BreakerSnapshot(
+                    State.HALF_OPEN,
+                    snap.openedAtNanos(),
+                    snap.epoch(),
+                    Math.max(0, snap.halfOpenInFlight() - 1),
+                    snap.halfOpenSuccesses()
+            );
+            if (snapshot.compareAndSet(snap, next)) {
+                return;
+            }
         }
-        if (state.get() == State.HALF_OPEN) {
-            halfOpenInFlight.updateAndGet(v -> Math.max(0, v - 1));
-            if (halfOpenSuccesses.incrementAndGet() >= halfOpenMaxProbes
-                    && state.compareAndSet(State.HALF_OPEN, State.CLOSED)) {
-                consecutiveFailures.set(0);
-                halfOpenInFlight.set(0);
+    }
+
+    public void recordSuccess() {
+        recordSuccess(snapshot.get().epoch());
+    }
+
+    public void recordSuccess(long epoch) {
+        if (!enabled) {
+            return;
+        }
+        BreakerSnapshot current = snapshot.get();
+        if (current.epoch() != epoch) {
+            return;
+        }
+        if (current.state() == State.CLOSED) {
+            window.recordSuccess();
+            return;
+        }
+        while (true) {
+            BreakerSnapshot snap = snapshot.get();
+            if (snap.epoch() != epoch || snap.state() != State.HALF_OPEN) {
+                return;
+            }
+            int nextInFlight = Math.max(0, snap.halfOpenInFlight() - 1);
+            int nextSuccesses = snap.halfOpenSuccesses() + 1;
+            if (nextSuccesses >= halfOpenMaxProbes) {
+                BreakerSnapshot next = new BreakerSnapshot(State.CLOSED, 0L, snap.epoch() + 1L, 0, 0);
+                if (snapshot.compareAndSet(snap, next)) {
+                    window.reset();
+                    return;
+                }
+            } else {
+                BreakerSnapshot next = new BreakerSnapshot(
+                        State.HALF_OPEN,
+                        snap.openedAtNanos(),
+                        snap.epoch(),
+                        nextInFlight,
+                        nextSuccesses
+                );
+                if (snapshot.compareAndSet(snap, next)) {
+                    return;
+                }
             }
         }
     }
 
     public void recordFailure() {
+        recordFailure(snapshot.get().epoch());
+    }
+
+    public void recordFailure(long epoch) {
         if (!enabled) {
             return;
         }
-        if (state.get() == State.HALF_OPEN) {
-            halfOpenInFlight.updateAndGet(v -> Math.max(0, v - 1));
-            if (state.compareAndSet(State.HALF_OPEN, State.OPEN)) {
-                openedAtNanos = System.nanoTime();
-            }
+        BreakerSnapshot current = snapshot.get();
+        if (current.epoch() != epoch) {
             return;
         }
-        if (consecutiveFailures.incrementAndGet() >= failureThreshold
-                && state.compareAndSet(State.CLOSED, State.OPEN)) {
-            openedAtNanos = System.nanoTime();
+        boolean shouldTrip = false;
+        if (current.state() == State.CLOSED) {
+            shouldTrip = window.recordFailure();
+            if (!shouldTrip) {
+                return;
+            }
+        }
+        while (true) {
+            BreakerSnapshot snap = snapshot.get();
+            if (snap.epoch() != epoch || snap.state() == State.OPEN) {
+                return;
+            }
+            if (snap.state() == State.HALF_OPEN || (snap.state() == State.CLOSED && shouldTrip)) {
+                BreakerSnapshot next = new BreakerSnapshot(State.OPEN, System.nanoTime(), snap.epoch() + 1L, 0, 0);
+                if (snapshot.compareAndSet(snap, next)) {
+                    window.reset();
+                    return;
+                }
+            } else {
+                return;
+            }
         }
     }
 
     public State currentState() {
-        return state.get();
+        return snapshot.get().state();
+    }
+
+    public BreakerSnapshot snapshot() {
+        return snapshot.get();
+    }
+
+    private static final class SlidingWindow {
+        private static final byte EMPTY = 0;
+        private static final byte SUCCESS = 1;
+        private static final byte FAILURE = 2;
+
+        private final byte[] ring;
+        private final int failureThreshold;
+        private final int failureRateThresholdPct;
+        private int head;
+        private int count;
+        private int failures;
+
+        SlidingWindow(int size, int failureThreshold, int failureRateThresholdPct) {
+            this.ring = new byte[size];
+            this.failureThreshold = failureThreshold;
+            this.failureRateThresholdPct = failureRateThresholdPct;
+        }
+
+        synchronized void recordSuccess() {
+            append(SUCCESS);
+        }
+
+        synchronized boolean recordFailure() {
+            append(FAILURE);
+            return failures >= failureThreshold
+                    && (failures * 100L) >= ((long) count * failureRateThresholdPct);
+        }
+
+        synchronized void reset() {
+            Arrays.fill(ring, EMPTY);
+            head = 0;
+            count = 0;
+            failures = 0;
+        }
+
+        private void append(byte outcome) {
+            if (count == ring.length) {
+                if (ring[head] == FAILURE) {
+                    failures--;
+                }
+            } else {
+                count++;
+            }
+            ring[head] = outcome;
+            if (outcome == FAILURE) {
+                failures++;
+            }
+            head = (head + 1) % ring.length;
+        }
     }
 }

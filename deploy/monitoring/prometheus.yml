@@ -6,9 +6,27 @@ rule_files:
   - /etc/prometheus/gamification-alerts.yml
 
 scrape_configs:
-  - job_name: gamification-app
+  - job_name: gamification-api
     metrics_path: /actuator/prometheus
     static_configs:
       - targets:
           - host.docker.internal:8080
           - host.docker.internal:18080
+        labels:
+          role: api
+
+  - job_name: gamification-streams
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets:
+          - host.docker.internal:18081
+        labels:
+          role: streams
+
+  - job_name: gamification-projector
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets:
+          - host.docker.internal:18082
+        labels:
+          role: projector

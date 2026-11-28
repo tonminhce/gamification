@@ -152,4 +152,60 @@ class RedisLwtDedupeLedgerIntegrationTest {
             assertEquals("COMPANY-Z", dltRecords.getFirst().companyId());
         }
     }
+
+    @Test
+    void claimBatchAndMarkEmittedBatchExecutePipelinedAcrossAllStatusesAndReloadAfterScriptFlush() throws Exception {
+        RedisLwtDedupeLedger ledger = new RedisLwtDedupeLedger(redisTemplate, 5_000L);
+        Instant now = Instant.now();
+
+        // Seed 3 distinct invoice states prior to batch call:
+        // 1) INV-B-EMITTED -> EMITTED for CO-1
+        ledger.claim("INV-B-EMITTED", "CO-1", "0:1", now, Duration.ofMinutes(5));
+        ledger.markEmitted("INV-B-EMITTED", "0:1", now);
+        // 2) INV-B-RECOVER -> CLAIMED by 0:2 (same source recovers)
+        ledger.claim("INV-B-RECOVER", "CO-2", "0:2", now, Duration.ofMinutes(5));
+        // 3) INV-B-OTHER -> CLAIMED by 0:3 (different source sees IN_FLIGHT_CLAIMED_BY_OTHER)
+        ledger.claim("INV-B-OTHER", "CO-3", "0:3", now, Duration.ofMinutes(5));
+
+        // Flush Redis script cache to also exercise pipelined NOSCRIPT recovery
+        redisTemplate.getConnectionFactory().getConnection().scriptingCommands().scriptFlush();
+
+        List<DedupeLedger.ClaimResult> batchResults = ledger.claimBatch(
+                List.of(
+                        new DedupeLedger.ClaimRequest("INV-B-NEW", "CO-4", "0:4", now),
+                        new DedupeLedger.ClaimRequest("INV-B-EMITTED", "CO-1", "0:5", now),
+                        new DedupeLedger.ClaimRequest("INV-B-EMITTED", "CO-HIJACK", "0:6", now),
+                        new DedupeLedger.ClaimRequest("INV-B-RECOVER", "CO-2", "0:2", now),
+                        new DedupeLedger.ClaimRequest("INV-B-OTHER", "CO-3", "0:99", now)
+                ),
+                Duration.ofMinutes(5)
+        );
+
+        assertEquals(5, batchResults.size());
+        assertEquals(DedupeLedger.ClaimStatus.CLAIMED_NEW, batchResults.get(0).status());
+        assertEquals(DedupeLedger.ClaimStatus.DUPLICATE_EMITTED, batchResults.get(1).status());
+        assertEquals(DedupeLedger.ClaimStatus.CONFLICT, batchResults.get(2).status());
+        assertEquals("CO-1", batchResults.get(2).existingCompanyId());
+        assertEquals(DedupeLedger.ClaimStatus.RECOVERABLE_CLAIMED_UNEMITTED, batchResults.get(3).status());
+        assertEquals(DedupeLedger.ClaimStatus.IN_FLIGHT_CLAIMED_BY_OTHER, batchResults.get(4).status());
+
+        // Flush scripts again and call pipelined markEmittedBatch
+        redisTemplate.getConnectionFactory().getConnection().scriptingCommands().scriptFlush();
+        ledger.markEmittedBatch(
+                List.of(
+                        new DedupeLedger.EmitRequest("INV-B-NEW", "0:4"),
+                        new DedupeLedger.EmitRequest("INV-B-RECOVER", "0:2")
+                ),
+                Instant.now()
+        );
+
+        assertEquals(
+                DedupeLedger.ClaimStatus.DUPLICATE_EMITTED,
+                ledger.claim("INV-B-NEW", "CO-4", "0:100", Instant.now(), Duration.ofMinutes(5)).status()
+        );
+        assertEquals(
+                DedupeLedger.ClaimStatus.DUPLICATE_EMITTED,
+                ledger.claim("INV-B-RECOVER", "CO-2", "0:101", Instant.now(), Duration.ofMinutes(5)).status()
+        );
+    }
 }

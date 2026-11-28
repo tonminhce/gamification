@@ -12,6 +12,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.SendResult;
 import org.springframework.stereotype.Service;
@@ -32,6 +33,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 @Service
+@ConditionalOnProperty(name = "app.roles.ingress-enabled", havingValue = "true", matchIfMissing = true)
 public class InvoiceEventPublisher {
 
     public enum AckMode {
@@ -100,20 +102,35 @@ public class InvoiceEventPublisher {
             RewardMetrics metrics,
             @Value("${app.ingest.ack-mode:async}") String ackMode,
             @Value("${app.ingest.ack-timeout-ms:5000}") long ackTimeoutMs,
+            @Value("${spring.kafka.producer.properties.[delivery.timeout.ms]:4500}") long deliveryTimeoutMs,
             @Value("${app.ingest.circuit-breaker.enabled:true}") boolean cbEnabled,
             @Value("${app.ingest.circuit-breaker.failure-threshold:20}") int cbFailureThreshold,
             @Value("${app.ingest.circuit-breaker.open-duration-ms:5000}") long cbOpenDurationMs,
-            @Value("${app.ingest.circuit-breaker.half-open-max-probes:5}") int cbHalfOpenProbes
+            @Value("${app.ingest.circuit-breaker.half-open-max-probes:5}") int cbHalfOpenProbes,
+            @Value("${app.ingest.circuit-breaker.sliding-window-size:0}") int cbSlidingWindowSize,
+            @Value("${app.ingest.circuit-breaker.failure-rate-threshold-pct:50}") int cbFailureRatePct
     ) {
         this(
                 kafkaTemplate,
                 topic,
                 maxInFlight,
                 metrics,
-                new PublishCircuitBreaker(cbEnabled, cbFailureThreshold, cbOpenDurationMs, cbHalfOpenProbes),
+                new PublishCircuitBreaker(
+                        cbEnabled,
+                        cbFailureThreshold,
+                        cbOpenDurationMs,
+                        cbHalfOpenProbes,
+                        cbSlidingWindowSize > 0 ? cbSlidingWindowSize : Math.max(1, cbFailureThreshold) * 2,
+                        cbFailureRatePct
+                ),
                 AckMode.parse(ackMode),
                 ackTimeoutMs
         );
+        if (this.ackMode == AckMode.BROKER_ACK && this.ackTimeoutMs < deliveryTimeoutMs) {
+            log.warn("app.ingest.ack-timeout-ms ({}) is lower than Kafka delivery.timeout.ms ({}); "
+                            + "broker retries may complete after BROKER_ACK timeout",
+                    this.ackTimeoutMs, deliveryTimeoutMs);
+        }
     }
 
     public PublishCircuitBreaker.State circuitBreakerState() {
@@ -125,15 +142,18 @@ public class InvoiceEventPublisher {
     }
 
     public InvoiceAcceptedResponse publish(InvoiceSimulationRequest request) {
-        if (!circuitBreaker.allowRequest()) {
-            metrics.recordCircuitRejected(1);
-            throw new OverloadException("Kafka publish circuit breaker is OPEN; retry shortly");
-        }
         if (!inFlightPermits.tryAcquire()) {
             metrics.recordRejectedOverload(1);
             throw new OverloadException("Ingestion queue saturated; retry shortly");
         }
+        PublishCircuitBreaker.Permit permit = circuitBreaker.acquirePermission();
+        if (!permit.allowed()) {
+            inFlightPermits.release();
+            metrics.recordCircuitRejected(1);
+            throw new OverloadException("Kafka publish circuit breaker is OPEN; retry shortly");
+        }
 
+        long epoch = permit.epoch();
         InvoiceIssuedEvent event = buildEvent(request, Instant.now());
         long startNanos = System.nanoTime();
         AtomicBoolean circuitRecorded = new AtomicBoolean(false);
@@ -144,13 +164,13 @@ public class InvoiceEventPublisher {
                 inFlightPermits.release();
                 if (ex != null) {
                     if (circuitRecorded.compareAndSet(false, true)) {
-                        circuitBreaker.recordFailure();
+                        circuitBreaker.recordFailure(epoch);
                     }
                     metrics.recordPublishFailed();
                     log.error("Asynchronous Kafka publish failed for invoiceId={}", event.invoiceId(), ex);
                 } else {
                     if (circuitRecorded.compareAndSet(false, true)) {
-                        circuitBreaker.recordSuccess();
+                        circuitBreaker.recordSuccess(epoch);
                     }
                     metrics.recordPublished(System.nanoTime() - startNanos);
                 }
@@ -158,20 +178,20 @@ public class InvoiceEventPublisher {
         } catch (KafkaException ex) {
             inFlightPermits.release();
             if (circuitRecorded.compareAndSet(false, true)) {
-                circuitBreaker.recordFailure();
+                circuitBreaker.recordFailure(epoch);
             }
             metrics.recordPublishFailed();
             throw new EventPublishException("Kafka rejected the invoice event", ex);
         } catch (Throwable t) {
             inFlightPermits.release();
             if (circuitRecorded.compareAndSet(false, true)) {
-                circuitBreaker.recordFailure();
+                circuitBreaker.releaseUnacquiredProbe(epoch);
             }
             throw t;
         }
 
         if (ackMode == AckMode.BROKER_ACK) {
-            awaitSingleAck(future, circuitRecorded);
+            awaitSingleAck(future, circuitRecorded, epoch);
         }
 
         metrics.recordAccepted(1);
@@ -185,15 +205,18 @@ public class InvoiceEventPublisher {
 
     public InvoiceBatchAcceptedResponse publishBatch(List<InvoiceSimulationRequest> requests) {
         int count = requests.size();
-        if (!circuitBreaker.allowRequest()) {
-            metrics.recordCircuitRejected(count);
-            throw new OverloadException("Kafka publish circuit breaker is OPEN; retry shortly");
-        }
         if (!inFlightPermits.tryAcquire(count)) {
             metrics.recordRejectedOverload(count);
             throw new OverloadException("Ingestion queue saturated for batch; retry shortly");
         }
+        PublishCircuitBreaker.Permit permit = circuitBreaker.acquirePermission();
+        if (!permit.allowed()) {
+            inFlightPermits.release(count);
+            metrics.recordCircuitRejected(count);
+            throw new OverloadException("Kafka publish circuit breaker is OPEN; retry shortly");
+        }
 
+        long epoch = permit.epoch();
         Instant batchNow = Instant.now();
         long batchStartNanos = System.nanoTime();
         AtomicInteger remaining = new AtomicInteger(count);
@@ -218,7 +241,9 @@ public class InvoiceEventPublisher {
                         succeeded.incrementAndGet();
                     }
                     if (remaining.decrementAndGet() == 0) {
-                        finalizeBatchCompletion(count, succeeded.get(), failed.get(), firstAsyncError.get(), batchStartNanos, circuitRecorded);
+                        finalizeBatchCompletion(
+                                count, succeeded.get(), failed.get(), firstAsyncError.get(),
+                                batchStartNanos, circuitRecorded, epoch);
                     }
                 });
                 if (futures != null) {
@@ -228,20 +253,22 @@ public class InvoiceEventPublisher {
             }
         } catch (KafkaException ex) {
             if (circuitRecorded.compareAndSet(false, true)) {
-                circuitBreaker.recordFailure();
+                circuitBreaker.recordFailure(epoch);
             }
-            recordPartialDispatchFailure(count, dispatched, remaining, succeeded, failed, firstAsyncError, batchStartNanos, circuitRecorded);
+            recordPartialDispatchFailure(count, dispatched, remaining, succeeded, failed,
+                    firstAsyncError, batchStartNanos, circuitRecorded, epoch);
             throw new EventPublishException("Kafka rejected the invoice batch", ex);
         } catch (Throwable t) {
             if (circuitRecorded.compareAndSet(false, true)) {
-                circuitBreaker.recordFailure();
+                circuitBreaker.recordFailure(epoch);
             }
-            recordPartialDispatchFailure(count, dispatched, remaining, succeeded, failed, firstAsyncError, batchStartNanos, circuitRecorded);
+            recordPartialDispatchFailure(count, dispatched, remaining, succeeded, failed,
+                    firstAsyncError, batchStartNanos, circuitRecorded, epoch);
             throw t;
         }
 
         if (futures != null) {
-            awaitBatchAck(futures, circuitRecorded);
+            awaitBatchAck(futures, circuitRecorded, epoch);
         }
 
         metrics.recordAccepted(count);
@@ -251,18 +278,18 @@ public class InvoiceEventPublisher {
         );
     }
 
-    private void awaitSingleAck(CompletableFuture<?> future, AtomicBoolean circuitRecorded) {
+    private void awaitSingleAck(CompletableFuture<?> future, AtomicBoolean circuitRecorded, long epoch) {
         try {
             future.get(ackTimeoutMs, TimeUnit.MILLISECONDS);
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             if (circuitRecorded.compareAndSet(false, true)) {
-                circuitBreaker.recordFailure();
+                circuitBreaker.recordFailure(epoch);
             }
             throw new EventPublishException("Interrupted while awaiting Kafka broker acknowledgment", ex);
         } catch (TimeoutException | ExecutionException ex) {
             if (circuitRecorded.compareAndSet(false, true)) {
-                circuitBreaker.recordFailure();
+                circuitBreaker.recordFailure(epoch);
             }
             throw new EventPublishException("Kafka broker acknowledgment failed", ex);
         }
@@ -270,20 +297,36 @@ public class InvoiceEventPublisher {
 
     private void awaitBatchAck(
             List<CompletableFuture<SendResult<String, InvoiceIssuedEvent>>> futures,
-            AtomicBoolean circuitRecorded
+            AtomicBoolean circuitRecorded,
+            long epoch
     ) {
+        CompletableFuture<Void> allDone = CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new));
+        CompletableFuture<Void> failFast = new CompletableFuture<>();
+        allDone.whenComplete((ignored, ex) -> {
+            if (ex != null) {
+                failFast.completeExceptionally(ex);
+            } else {
+                failFast.complete(null);
+            }
+        });
+        for (CompletableFuture<SendResult<String, InvoiceIssuedEvent>> future : futures) {
+            future.whenComplete((ignored, ex) -> {
+                if (ex != null) {
+                    failFast.completeExceptionally(ex);
+                }
+            });
+        }
         try {
-            CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new))
-                    .get(ackTimeoutMs, TimeUnit.MILLISECONDS);
+            failFast.get(ackTimeoutMs, TimeUnit.MILLISECONDS);
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             if (circuitRecorded.compareAndSet(false, true)) {
-                circuitBreaker.recordFailure();
+                circuitBreaker.recordFailure(epoch);
             }
             throw new EventPublishException("Interrupted while awaiting Kafka batch durability", ex);
         } catch (TimeoutException | ExecutionException ex) {
             if (circuitRecorded.compareAndSet(false, true)) {
-                circuitBreaker.recordFailure();
+                circuitBreaker.recordFailure(epoch);
             }
             throw new EventPublishException("Kafka batch durability acknowledgment failed", ex);
         }
@@ -297,7 +340,8 @@ public class InvoiceEventPublisher {
             AtomicInteger failed,
             AtomicReference<Throwable> firstAsyncError,
             long batchStartNanos,
-            AtomicBoolean circuitRecorded
+            AtomicBoolean circuitRecorded,
+            long epoch
     ) {
         if (dispatched > 0) {
             metrics.recordAccepted(dispatched);
@@ -306,7 +350,8 @@ public class InvoiceEventPublisher {
         if (unsent > 0) {
             metrics.recordPublishFailed(unsent);
             if (remaining.addAndGet(-unsent) == 0) {
-                finalizeBatchCompletion(totalCount, succeeded.get(), failed.get(), firstAsyncError.get(), batchStartNanos, circuitRecorded);
+                finalizeBatchCompletion(totalCount, succeeded.get(), failed.get(), firstAsyncError.get(),
+                        batchStartNanos, circuitRecorded, epoch);
             }
         }
     }
@@ -317,18 +362,19 @@ public class InvoiceEventPublisher {
             int asyncFailCount,
             Throwable sampleError,
             long batchStartNanos,
-            AtomicBoolean circuitRecorded
+            AtomicBoolean circuitRecorded,
+            long epoch
     ) {
         inFlightPermits.release(permitsToRelease);
         if (okCount > 0) {
             if (asyncFailCount == 0 && circuitRecorded.compareAndSet(false, true)) {
-                circuitBreaker.recordSuccess();
+                circuitBreaker.recordSuccess(epoch);
             }
             metrics.recordBatchPublished(okCount, System.nanoTime() - batchStartNanos);
         }
         if (asyncFailCount > 0) {
             if (circuitRecorded.compareAndSet(false, true)) {
-                circuitBreaker.recordFailure();
+                circuitBreaker.recordFailure(epoch);
             }
             metrics.recordPublishFailed(asyncFailCount);
             log.error("Asynchronous Kafka batch publish failed for {} invoice(s)", asyncFailCount, sampleError);

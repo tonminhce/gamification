@@ -52,13 +52,19 @@ public class HighThroughputRocksDBConfig implements RocksDBConfigSetter {
         tableConfig.setCacheIndexAndFilterBlocks(true);
         tableConfig.setPinL0FilterAndIndexBlocksInCache(true);
 
+        boolean isWindowStore = storeName != null && storeName.contains("company-window-store");
+        long effectiveWriteBufferBytes = isWindowStore
+                ? Math.min(writeBufferBytes, 8L * 1024L * 1024L)
+                : writeBufferBytes;
+        int maxBackgroundJobs = isWindowStore ? 2 : 4;
+
         options.setTableFormatConfig(tableConfig);
-        options.setWriteBufferSize(writeBufferBytes);
+        options.setWriteBufferSize(effectiveWriteBufferBytes);
         options.setMaxWriteBufferNumber(3);
         options.setMinWriteBufferNumberToMerge(1);
         options.setCompressionType(CompressionType.LZ4_COMPRESSION);
         options.setCompactionStyle(CompactionStyle.LEVEL);
-        options.setMaxBackgroundJobs(4);
+        options.setMaxBackgroundJobs(maxBackgroundJobs);
     }
 
     @Override

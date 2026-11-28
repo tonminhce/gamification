@@ -90,11 +90,12 @@ Be crisp with your Tech Lead here—senior engineers love clear boundary honesty
    - Consumer `isolation.level=read_committed` (never reads aborted Streams transactions).
    - Manual `AckMode.BATCH` commits only *after* Redis Lua succeeds.
    - Multi-partition grouping in `LeaderboardProjector` (preserves strict per-partition state isolation).
-   - Atomic Lua script (`apply_delta_batch.lua`) combining:
-     1. Per-partition `PENDING` recovery marker (`scoreBefore` vs `scoreAfter` verification).
-     2. Per-partition offset checkpoint (`einv:projector-checkpoint:{topic}:{partition}`) that skips already-applied offsets while tolerating EOS transaction-control/abort offset gaps.
-     3. Daily-bucketed expiring `einv:processed-deltas:{epochDay}` Sets (`SMISMEMBER` + `SADD` + `EXPIRE`), bounding Redis memory while protecting against outbox/republish at new offsets.
-     4. Per-company coalescing so Redis executes **1 `ZINCRBY` per company per batch**.
+    - Atomic Lua script (`apply_delta_batch.lua`) combining (with all keys colocated on one Redis Cluster slot via `{leaderboard}` hash tags):
+     1. Distributed `einv:{leaderboard}:rebuild-lock` fencing (`KEYS[4]`/`ARGV[4]`) so snapshot rebuilds never race concurrent projector writes.
+     2. Per-partition `PENDING` recovery marker (`scoreBefore` vs `scoreAfter` verification).
+     3. Per-partition offset checkpoint (`einv:{leaderboard}:projector-checkpoint:{topic}:{partition}`) that skips already-applied offsets while tolerating EOS transaction-control/abort offset gaps.
+     4. Daily-bucketed expiring `einv:{leaderboard}:processed-deltas:{epochDay}` Sets (`SMISMEMBER` + `SADD` + `EXPIRE`), bounding Redis memory while protecting against outbox/republish at new offsets.
+     5. Per-company coalescing so Redis executes **1 `ZINCRBY` per company per batch**.
 
 #### Hop 6: Read Model & Latency Optimization (`LeaderboardService`, `rank_and_score.lua`)
 - **Competition Ranking Semantics (`1, 1, 3`)**:
@@ -143,7 +144,7 @@ Use these formulas on the whiteboard when your Tech Lead asks *"How do we take t
 Run every command from the repo root. (If ports `8080/9092/6379` are free on your machine, omit the `19092/16379/18080` overrides.)
 
 ### Step 1: Show Automated Proof First (2 minutes)
-Point out that we don't just test with mocks—we run **56 automated tests** including **real Kafka 4.4.0 + Redis 7.4 via Testcontainers** (plus aborted-transaction chaos, `FLUSHDB` snapshot/cold rebuilds, and external LWT CAS tests):
+Point out that we don't just test with mocks—we run **78 automated tests** including **real Kafka 4.4.0 + Redis 7.4 via Testcontainers** (plus aborted-transaction chaos, `FLUSHDB` snapshot/cold rebuilds, `X-Admin-Token` auth, pipelined `ExternalLedgerBatchProcessor`, `{leaderboard}` CRC16 cluster slot verification, and external LWT CAS tests):
 ```bash
 export JAVA_HOME=$(/usr/libexec/java_home -v 25)
 mvn test
@@ -246,12 +247,13 @@ Point out on screen:
 Use these points when your Tech Lead asks about **multi-region/K8s production readiness, disaster recovery (`FLUSHDB`), RPO=0 ingress, and partition scaling**:
 
 1. **Snapshot + Partition-Offset Manifest + Rebuild (`POST /api/admin/snapshots` & `/rebuild`):**
-   - Redis uses async AOF and is never the source of truth. `captureSnapshot()` atomically captures the `ZSET` and all `N` partition checkpoints (`einv:projector-checkpoint:{topic}:{p}`, falling back to Kafka committed consumer group offsets for idle partitions) + processed delta markers.
-   - Even after a total `redis-cli FLUSHDB`, `POST /api/admin/snapshots/rebuild` (or `?cold=true` from Kafka topic retention) pauses the projector listener, restores the barrier + delta markers, replays Kafka suffix records with `isolation.level=read_committed`, and recovers **100% exact points in ~583 ms** in our local benchmark.
-2. **Dual Ingress Durability + Circuit Breaker (`PublishCircuitBreaker`, `app.ingest.ack-mode`):**
-   - `async` (default): `261k accepted/s` on Virtual Threads (fast when upstream e-Invoice DB already persisted the invoice).
-   - `broker-ack`: awaits `CompletableFuture.allOf(batchFutures)` on Virtual Threads—only **1 `acks=all` broker RTT per 1,000 invoices**, delivering **`67.6k–108.5k durable accepted/s`** with **RPO = 0** before returning `202 DURABLE`!
-   - `PublishCircuitBreaker` + `Semaphore` shed stalled brokers immediately in microseconds (`503 Retry-After: 1`).
-3. **Why Local RocksDB Beats Synchronous External LWT for Raw Throughput (`101.9k/s` vs `4.5k/s`):**
-   - Enabling `APP_DEDUPE_MODE=external-ledger` activates `RedisLwtDedupeLedger` (`CLAIMED -> EMITTED` atomic Lua CAS, zero local RocksDB dedupe state, schema template in `deploy/scylla/schema.cql`) so `invoice-events` can scale from 12 -> 64 -> 128 partitions without state migration—at the measured cost of **2 external network RTTs per invoice (`4,513/s` vs `101,939/s` on local RocksDB+Bloom)**.
-   - Run the full Stage 3 Benchmark Contract (`offered / accepted / durable / processed / applied` + freshness p95 + `droppedIterations`) anytime via `scripts/Stage3LoadBenchmark.java`.
+   - Redis uses async AOF and is never the source of truth. `captureSnapshot()` atomically runs `CAPTURE_LUA` (rejecting active `einv:{leaderboard}:rebuild-lock` or `PENDING` markers) to capture `einv:{leaderboard}:board` and all `N` partition checkpoints (`einv:{leaderboard}:projector-checkpoint:{topic}:{p}`, falling back to Kafka committed consumer group offsets for idle partitions) + processed delta markers.
+   - Admin endpoints support constant-time `X-Admin-Token` validation (`401` missing / `403` wrong). Even after a total `redis-cli FLUSHDB`, `POST /api/admin/snapshots/rebuild` (or `?cold=true` from Kafka topic retention) acquires `SET ... NX PX` distributed `rebuild-lock`, pauses the projector listener, restores barrier markers + reconstructs delta markers via `read_committed` Kafka replay, replays suffix records, and recovers **100% exact points in ~583 ms – 1,112 ms** (`3,010,010` points verified) in our local benchmark.
+2. **Dual Ingress Durability + Atomic Circuit Breaker (`PublishCircuitBreaker`, `app.ingest.ack-mode`):**
+   - `async` (default): `261k–277k accepted/s` (`131.1k applied/s`) on Virtual Threads (fast when upstream e-Invoice DB already persisted the invoice).
+   - `broker-ack`: awaits `CompletableFuture.allOf(batchFutures)` fail-fast on Virtual Threads—only **1 `acks=all` broker RTT per 1,000 invoices**, delivering **`67.6k–108.5k durable accepted/s`** with **RPO = 0** before returning `202 DURABLE`!
+   - Lock-free `AtomicReference` ring-buffer `PublishCircuitBreaker` + permit-first `Semaphore` shed stalled brokers immediately (`503 Retry-After: 1`).
+3. **Why Pipelining Lifted External LWT Ledger by ~7x (`31.4k/s` vs `4.5k/s`)—and Why Local RocksDB Still Leads (`131.1k/s`):**
+   - Enabling `APP_DEDUPE_MODE=external-ledger` disables Kafka Streams (`RewardStreamsConfig`) completely—**zero local RocksDB state store**—and activates `ExternalLedgerBatchProcessor`, which pipelines `RedisLwtDedupeLedger.claimBatch()` across up to 500 records/poll, awaits `acks=all` produce futures onto `company-reward-deltas`, and executes `markEmittedBatch()` only after broker durability is confirmed.
+   - That pipelining raises Mode C throughput from **4,513/s -> 31,414 applied/s** (`180.5k accepted/s`, `13.43 ms` under-load read P95), letting `invoice-events` scale from 12 -> 64 -> 128 partitions without state migration—while local RocksDB + 12-bucket Bloom still reaches **101.9k–131.1k applied/s** on single-node hardware because lookups stay in process RAM/NVMe.
+   - Run the full Stage 3 Benchmark Contract (`offered / accepted / durable / processed / applied` + freshness p95 + `droppedIterations`) anytime via `scripts/Stage3LoadBenchmark.java`. Also note `deploy/k8s/gamification-stage3.yaml` splits pods into independent `gamification-api` (HPA), `gamification-streams` (StatefulSet), and `gamification-projector` roles.

@@ -37,6 +37,32 @@ class HighThroughputRocksDBConfigTest {
     }
 
     @Test
+    void sizesWindowStoreMoreConservativelyThanDedupeStore() {
+        HighThroughputRocksDBConfig dedupeSetter = new HighThroughputRocksDBConfig();
+        HighThroughputRocksDBConfig windowSetter = new HighThroughputRocksDBConfig();
+        Options dedupeOpts = new Options();
+        Options windowOpts = new Options();
+        try {
+            Map<String, Object> configs = Map.of(
+                    HighThroughputRocksDBConfig.BLOCK_CACHE_MB_CONFIG, 64L,
+                    HighThroughputRocksDBConfig.WRITE_BUFFER_MB_CONFIG, 32L
+            );
+            dedupeSetter.setConfig("invoice-dedupe-store", dedupeOpts, configs);
+            windowSetter.setConfig("company-window-store", windowOpts, configs);
+
+            assertEquals(32L * 1024L * 1024L, dedupeOpts.writeBufferSize());
+            assertEquals(8L * 1024L * 1024L, windowOpts.writeBufferSize());
+            assertEquals(4, dedupeOpts.maxBackgroundJobs());
+            assertEquals(2, windowOpts.maxBackgroundJobs());
+        } finally {
+            dedupeSetter.close("invoice-dedupe-store", dedupeOpts);
+            windowSetter.close("company-window-store", windowOpts);
+            dedupeOpts.close();
+            windowOpts.close();
+        }
+    }
+
+    @Test
     void concurrentStoresSharingSameLogicalNameDoNotFreeEachOthersFilters() throws Exception {
         int workers = 12;
         CyclicBarrier barrier = new CyclicBarrier(workers);

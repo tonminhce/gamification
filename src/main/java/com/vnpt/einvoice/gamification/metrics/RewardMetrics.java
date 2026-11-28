@@ -1,16 +1,20 @@
 package com.vnpt.einvoice.gamification.metrics;
 
 import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.springframework.stereotype.Component;
 
+import java.time.Instant;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Centralized pipeline metrics covering REST ingress, Streams deduplication,
- * window aggregation, and Redis leaderboard projection.
+ * window aggregation, Redis leaderboard projection, and DR snapshots.
  */
 @Component
 public class RewardMetrics {
@@ -26,6 +30,8 @@ public class RewardMetrics {
     private final Counter dedupeDuplicate;
     private final Counter dedupeConflict;
     private final Counter dedupeExpired;
+    private final Counter dedupeFutureSkew;
+    private final Counter invalidEvents;
     private final Counter dedupeLedgerRecovered;
     private final Counter bloomNegativeSkip;
     private final Counter bloomHit;
@@ -36,10 +42,15 @@ public class RewardMetrics {
     private final Counter projectorBatches;
     private final Counter projectorDeltasApplied;
     private final Counter projectorDeltasSkipped;
+    private final Counter projectorDeltasInvalid;
+    private final Counter projectorFailed;
     private final Timer projectorApplyLatency;
+    private final Timer leaderboardReadLatency;
 
     private final Counter snapshotsCaptured;
     private final Counter snapshotsRebuilt;
+    private final AtomicInteger streamsErrorState = new AtomicInteger(0);
+    private final AtomicLong lastSnapshotEpochMs = new AtomicLong(0L);
 
     public RewardMetrics(MeterRegistry registry) {
         this.invoicesAccepted = registry.counter("gamification.invoice.accepted");
@@ -54,6 +65,8 @@ public class RewardMetrics {
         this.dedupeDuplicate = registry.counter("gamification.streams.dedupe.duplicate");
         this.dedupeConflict = registry.counter("gamification.streams.dedupe.conflict");
         this.dedupeExpired = registry.counter("gamification.streams.dedupe.expired");
+        this.dedupeFutureSkew = registry.counter("gamification.streams.dedupe.future_skew");
+        this.invalidEvents = registry.counter("gamification.streams.events.invalid");
         this.dedupeLedgerRecovered = registry.counter("gamification.streams.dedupe.ledger.recovered");
         this.bloomNegativeSkip = registry.counter("gamification.streams.dedupe.bloom_skip");
         this.bloomHit = registry.counter("gamification.streams.dedupe.bloom_hit");
@@ -64,16 +77,34 @@ public class RewardMetrics {
         this.projectorBatches = registry.counter("gamification.projector.batches");
         this.projectorDeltasApplied = registry.counter("gamification.projector.deltas.applied");
         this.projectorDeltasSkipped = registry.counter("gamification.projector.deltas.skipped");
+        this.projectorDeltasInvalid = registry.counter("gamification.projector.deltas.invalid");
+        this.projectorFailed = registry.counter("gamification.projector.failed");
         this.projectorApplyLatency = Timer.builder("gamification.projector.apply.latency")
+                .publishPercentileHistogram()
+                .register(registry);
+        this.leaderboardReadLatency = Timer.builder("gamification.leaderboard.read.latency")
                 .publishPercentileHistogram()
                 .register(registry);
 
         this.snapshotsCaptured = registry.counter("gamification.snapshot.captured");
         this.snapshotsRebuilt = registry.counter("gamification.snapshot.rebuilt");
+
+        Gauge.builder("gamification.streams.error", streamsErrorState, AtomicInteger::get)
+                .register(registry);
+        Gauge.builder("gamification.snapshot.age.seconds", this, RewardMetrics::computeSnapshotAgeSeconds)
+                .register(registry);
     }
 
     public static RewardMetrics noop() {
         return new RewardMetrics(new SimpleMeterRegistry());
+    }
+
+    private double computeSnapshotAgeSeconds() {
+        long capturedAtMs = lastSnapshotEpochMs.get();
+        if (capturedAtMs <= 0L) {
+            return 0.0;
+        }
+        return Math.max(0.0, (System.currentTimeMillis() - capturedAtMs) / 1000.0);
     }
 
     public void recordAccepted(int count) {
@@ -128,6 +159,14 @@ public class RewardMetrics {
         dedupeExpired.increment();
     }
 
+    public void recordDedupeFutureSkew() {
+        dedupeFutureSkew.increment();
+    }
+
+    public void recordInvalidEvent() {
+        invalidEvents.increment();
+    }
+
     public void recordBloomNegativeSkip() {
         bloomNegativeSkip.increment();
     }
@@ -151,8 +190,31 @@ public class RewardMetrics {
         projectorApplyLatency.record(elapsedNanos, TimeUnit.NANOSECONDS);
     }
 
+    public void recordDeltaInvalid() {
+        projectorDeltasInvalid.increment();
+    }
+
+    public void recordProjectorFailed() {
+        projectorFailed.increment();
+    }
+
+    public void recordLeaderboardRead(long elapsedNanos) {
+        leaderboardReadLatency.record(elapsedNanos, TimeUnit.NANOSECONDS);
+    }
+
+    public void setStreamsError(boolean error) {
+        streamsErrorState.set(error ? 1 : 0);
+    }
+
+    public void updateLastSnapshotTime(Instant capturedAt) {
+        if (capturedAt != null) {
+            lastSnapshotEpochMs.set(capturedAt.toEpochMilli());
+        }
+    }
+
     public void recordSnapshotCaptured() {
         snapshotsCaptured.increment();
+        lastSnapshotEpochMs.set(System.currentTimeMillis());
     }
 
     public void recordSnapshotRebuilt() {
