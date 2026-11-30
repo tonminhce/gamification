@@ -8,10 +8,13 @@ import java.nio.charset.StandardCharsets;
 
 /**
  * Single authoritative Redis Cluster hash-tagged keyspace definition for the leaderboard,
- * delta batch recovery markers, projector checkpoints, processed-delta buckets, and rebuild locks.
+ * delta batch recovery markers, projector checkpoints, processed-delta buckets, shadow rebuild
+ * namespaces, and distributed rebuild locks.
  *
- * <p>All derived keys share the {@code {leaderboard}} hash tag so multi-key Lua scripts
- * ({@code apply_delta_batch.lua} and {@code CAPTURE_LUA}) always target a single Redis Cluster slot.
+ * <p>All derived keys within a shard share a single {@code {hashtag}} so multi-key Lua scripts
+ * ({@code apply_delta_batch.lua}, {@code CAPTURE_LUA}, and {@code SWAP_SHADOW_TO_LIVE_LUA})
+ * always target one Redis Cluster slot, while {@code app.leaderboard.shards > 1} distributes
+ * companies deterministically across multiple Redis Cluster slots/nodes.
  */
 @Component
 public final class LeaderboardKeyspace {
@@ -22,12 +25,33 @@ public final class LeaderboardKeyspace {
     private final String namespace;
     private final String leaderboardKey;
     private final String processedDeltaSetPrefix;
+    private final String rebuildLockKeyOverride;
+    private final int shardCount;
+
+    public LeaderboardKeyspace(
+            String namespace,
+            String configuredLeaderboardKey,
+            String configuredProcessedDeltaPrefix
+    ) {
+        this(namespace, configuredLeaderboardKey, configuredProcessedDeltaPrefix, 1, null);
+    }
 
     @Autowired
     public LeaderboardKeyspace(
             @Value("${app.leaderboard.namespace:" + DEFAULT_NAMESPACE + "}") String namespace,
             @Value("${app.leaderboard.key:}") String configuredLeaderboardKey,
-            @Value("${app.leaderboard.processed-delta-set:}") String configuredProcessedDeltaPrefix
+            @Value("${app.leaderboard.processed-delta-set:}") String configuredProcessedDeltaPrefix,
+            @Value("${app.leaderboard.shards:1}") int shardCount
+    ) {
+        this(namespace, configuredLeaderboardKey, configuredProcessedDeltaPrefix, shardCount, null);
+    }
+
+    private LeaderboardKeyspace(
+            String namespace,
+            String configuredLeaderboardKey,
+            String configuredProcessedDeltaPrefix,
+            int shardCount,
+            String rebuildLockKeyOverride
     ) {
         String baseNs = normalize(namespace, DEFAULT_NAMESPACE);
         String resolvedLeaderboard = (configuredLeaderboardKey != null && !configuredLeaderboardKey.isBlank())
@@ -44,6 +68,8 @@ public final class LeaderboardKeyspace {
         this.namespace = resolvedNamespace;
         this.leaderboardKey = resolvedLeaderboard;
         this.processedDeltaSetPrefix = resolvedProcessedPrefix;
+        this.shardCount = Math.max(1, shardCount);
+        this.rebuildLockKeyOverride = rebuildLockKeyOverride;
     }
 
     public static LeaderboardKeyspace defaultKeyspace() {
@@ -52,14 +78,60 @@ public final class LeaderboardKeyspace {
 
     public static LeaderboardKeyspace fromNamespace(String namespace) {
         String ns = normalize(namespace, DEFAULT_NAMESPACE);
-        return new LeaderboardKeyspace(ns, ns + ":board", ns + ":processed-deltas");
+        return new LeaderboardKeyspace(ns, ns + ":board", ns + ":processed-deltas", 1, null);
     }
 
     public static LeaderboardKeyspace fromKeys(String leaderboardKey, String processedDeltaSetPrefix) {
         String lb = normalize(leaderboardKey, DEFAULT_NAMESPACE + ":board");
         String ns = inferNamespace(lb);
         String pds = normalize(processedDeltaSetPrefix, ns + ":processed-deltas");
-        return new LeaderboardKeyspace(ns, lb, pds);
+        return new LeaderboardKeyspace(ns, lb, pds, 1, null);
+    }
+
+    public int shardCount() {
+        return shardCount;
+    }
+
+    public int shardForCompany(String companyId) {
+        if (shardCount <= 1 || companyId == null || companyId.isEmpty()) {
+            return 0;
+        }
+        long hash = 0x811C9DC5L;
+        for (int i = 0; i < companyId.length(); i++) {
+            hash ^= companyId.charAt(i);
+            hash = (hash * 0x01000193L) & 0xFFFFFFFFL;
+        }
+        return (int) (hash % shardCount);
+    }
+
+    public LeaderboardKeyspace shard(int shardIndex) {
+        if (shardCount <= 1 || shardIndex == 0 && DEFAULT_NAMESPACE.equals(namespace) && shardCount == 1) {
+            return this;
+        }
+        if (shardIndex < 0 || shardIndex >= shardCount) {
+            throw new IllegalArgumentException("Shard index out of range: " + shardIndex + " for shardCount=" + shardCount);
+        }
+        String shardNs = shardNamespace(namespace, shardIndex);
+        return new LeaderboardKeyspace(shardNs, shardNs + ":board", shardNs + ":processed-deltas", 1, null);
+    }
+
+    /**
+     * Returns an isolated shadow keyspace inside the SAME Redis Cluster hash tag ({@code {leaderboard}})
+     * so atomic {@code RENAME}/{@code UNLINK} cutover executes in one Lua script without cross-slot errors,
+     * while preserving the shared live {@code rebuildLockKey()} for fencing.
+     */
+    public LeaderboardKeyspace shadow(String shadowGeneration) {
+        if (shadowGeneration == null || shadowGeneration.isBlank()) {
+            throw new IllegalArgumentException("shadowGeneration must not be blank");
+        }
+        String shadowNs = namespace + ":shadow:" + shadowGeneration.trim();
+        return new LeaderboardKeyspace(
+                shadowNs,
+                shadowNs + ":board",
+                shadowNs + ":processed-deltas",
+                1,
+                rebuildLockKey()
+        );
     }
 
     public String namespace() {
@@ -87,11 +159,15 @@ public final class LeaderboardKeyspace {
     }
 
     public String rebuildLockKey() {
-        return namespace + ":rebuild-lock";
+        return rebuildLockKeyOverride != null ? rebuildLockKeyOverride : namespace + ":rebuild-lock";
     }
 
     public String scanPattern() {
         return namespace + ":*";
+    }
+
+    public String shadowWildcardPattern() {
+        return namespace + ":shadow:*";
     }
 
     /**
@@ -123,6 +199,15 @@ public final class LeaderboardKeyspace {
             }
         }
         return crc16(bytes, 0, bytes.length) & (REDIS_CLUSTER_SLOTS - 1);
+    }
+
+    private static String shardNamespace(String baseNamespace, int shardIndex) {
+        int open = baseNamespace.indexOf('{');
+        int close = open >= 0 ? baseNamespace.indexOf('}', open + 1) : -1;
+        if (open >= 0 && close > open + 1) {
+            return baseNamespace.substring(0, close) + "-" + shardIndex + baseNamespace.substring(close);
+        }
+        return baseNamespace + ":{shard-" + shardIndex + "}";
     }
 
     private static int crc16(byte[] data, int from, int to) {

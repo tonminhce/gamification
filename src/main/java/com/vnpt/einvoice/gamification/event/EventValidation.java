@@ -33,14 +33,27 @@ public final class EventValidation {
     }
 
     public static boolean isValidInvoiceEvent(String key, InvoiceIssuedEvent event) {
-        return event != null
-                && InvoiceIssuedEvent.TYPE.equals(event.eventType())
-                && event.schemaVersion() == InvoiceIssuedEvent.SCHEMA_VERSION
-                && event.occurredAt() != null
-                && isValidId(event.invoiceId())
-                && isValidId(event.companyId())
-                && key != null
-                && key.equals(event.invoiceId());
+        if (event == null
+                || event.schemaVersion() != InvoiceIssuedEvent.SCHEMA_VERSION
+                || event.occurredAt() == null
+                || !isValidId(event.invoiceId())
+                || !isValidId(event.companyId())
+                || key == null
+                || !key.equals(event.invoiceId())) {
+            return false;
+        }
+        String type = event.eventType();
+        Long delta = event.pointsDelta();
+        if (InvoiceIssuedEvent.TYPE.equals(type)) {
+            return delta == null || delta > 0L;
+        }
+        if (InvoiceIssuedEvent.CANCELLED_TYPE.equals(type)) {
+            return delta == null || delta < 0L;
+        }
+        if (InvoiceIssuedEvent.ADJUSTED_TYPE.equals(type)) {
+            return delta != null && delta != 0L;
+        }
+        return false;
     }
 
     public static boolean isValidDelta(CompanyRewardDelta delta) {
@@ -50,6 +63,6 @@ public final class EventValidation {
                 && !delta.deltaId().isBlank()
                 && delta.deltaId().length() <= MAX_DELTA_ID_LENGTH
                 && isValidId(delta.companyId())
-                && delta.deltaPoints() > 0L;
+                && delta.deltaPoints() != 0L;
     }
 }

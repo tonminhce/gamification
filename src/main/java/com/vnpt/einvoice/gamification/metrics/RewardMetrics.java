@@ -13,8 +13,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Centralized pipeline metrics covering REST ingress, Streams deduplication,
- * window aggregation, Redis leaderboard projection, and DR snapshots.
+ * Centralized pipeline metrics covering REST ingress, downstream backpressure,
+ * Streams deduplication, window aggregation, Redis leaderboard projection,
+ * authoritative reward ledger settlement, and DR snapshots.
  */
 @Component
 public class RewardMetrics {
@@ -23,6 +24,7 @@ public class RewardMetrics {
     private final Counter invoicesPublished;
     private final Counter invoicesPublishFailed;
     private final Counter invoicesRejectedOverload;
+    private final Counter invoicesRejectedLag;
     private final Counter circuitBreakerRejected;
     private final Timer publishLatency;
 
@@ -33,8 +35,11 @@ public class RewardMetrics {
     private final Counter dedupeFutureSkew;
     private final Counter invalidEvents;
     private final Counter dedupeLedgerRecovered;
+    private final Counter dedupeLedgerEmitLeaseLost;
     private final Counter bloomNegativeSkip;
     private final Counter bloomHit;
+    private final Counter bloomSaturated;
+    private final Counter bloomWarmupTruncated;
 
     private final Counter windowsEmitted;
     private final Counter windowPointsEmitted;
@@ -49,16 +54,25 @@ public class RewardMetrics {
 
     private final Counter snapshotsCaptured;
     private final Counter snapshotsRebuilt;
+    private final Counter reversalsProcessed;
+    private final Counter outboxEnqueued;
+    private final Counter outboxRelayed;
+    private final Counter outboxFailed;
+
     private final AtomicInteger streamsErrorState = new AtomicInteger(0);
     private final AtomicLong lastSnapshotEpochMs = new AtomicLong(0L);
+    private final AtomicLong downstreamConsumerLag = new AtomicLong(0L);
+    private final AtomicLong estimatedQueueAgeMs = new AtomicLong(0L);
 
     public RewardMetrics(MeterRegistry registry) {
         this.invoicesAccepted = registry.counter("gamification.invoice.accepted");
         this.invoicesPublished = registry.counter("gamification.invoice.published");
         this.invoicesPublishFailed = registry.counter("gamification.invoice.publish.failed");
         this.invoicesRejectedOverload = registry.counter("gamification.invoice.rejected.overload");
+        this.invoicesRejectedLag = registry.counter("gamification.invoice.rejected.lag");
         this.circuitBreakerRejected = registry.counter("gamification.ingest.circuit.rejected");
         this.publishLatency = Timer.builder("gamification.invoice.publish.latency")
+                .publishPercentileHistogram()
                 .register(registry);
 
         this.dedupeUnique = registry.counter("gamification.streams.dedupe.unique");
@@ -68,8 +82,11 @@ public class RewardMetrics {
         this.dedupeFutureSkew = registry.counter("gamification.streams.dedupe.future_skew");
         this.invalidEvents = registry.counter("gamification.streams.events.invalid");
         this.dedupeLedgerRecovered = registry.counter("gamification.streams.dedupe.ledger.recovered");
+        this.dedupeLedgerEmitLeaseLost = registry.counter("gamification.streams.dedupe.ledger.emit_lease_lost");
         this.bloomNegativeSkip = registry.counter("gamification.streams.dedupe.bloom_skip");
         this.bloomHit = registry.counter("gamification.streams.dedupe.bloom_hit");
+        this.bloomSaturated = registry.counter("gamification.streams.dedupe.bloom.saturated");
+        this.bloomWarmupTruncated = registry.counter("gamification.streams.dedupe.bloom.warmup_truncated");
 
         this.windowsEmitted = registry.counter("gamification.streams.window.emitted");
         this.windowPointsEmitted = registry.counter("gamification.streams.window.points");
@@ -88,10 +105,20 @@ public class RewardMetrics {
 
         this.snapshotsCaptured = registry.counter("gamification.snapshot.captured");
         this.snapshotsRebuilt = registry.counter("gamification.snapshot.rebuilt");
+        this.reversalsProcessed = registry.counter("gamification.ledger.reversals");
+        this.outboxEnqueued = registry.counter("gamification.outbox.enqueued");
+        this.outboxRelayed = registry.counter("gamification.outbox.relayed");
+        this.outboxFailed = registry.counter("gamification.outbox.failed");
 
         Gauge.builder("gamification.streams.error", streamsErrorState, AtomicInteger::get)
                 .register(registry);
         Gauge.builder("gamification.snapshot.age.seconds", this, RewardMetrics::computeSnapshotAgeSeconds)
+                .register(registry);
+        Gauge.builder("gamification.snapshot.missing", this, RewardMetrics::computeSnapshotMissing)
+                .register(registry);
+        Gauge.builder("gamification.ingest.lag.total", downstreamConsumerLag, AtomicLong::get)
+                .register(registry);
+        Gauge.builder("gamification.ingest.queue_age.ms", estimatedQueueAgeMs, AtomicLong::get)
                 .register(registry);
     }
 
@@ -105,6 +132,10 @@ public class RewardMetrics {
             return 0.0;
         }
         return Math.max(0.0, (System.currentTimeMillis() - capturedAtMs) / 1000.0);
+    }
+
+    private double computeSnapshotMissing() {
+        return lastSnapshotEpochMs.get() == 0L ? 1.0 : 0.0;
     }
 
     public void recordAccepted(int count) {
@@ -135,6 +166,17 @@ public class RewardMetrics {
         invoicesRejectedOverload.increment(count);
     }
 
+    public void recordRejectedLag(int count) {
+        if (count > 0) {
+            invoicesRejectedLag.increment(count);
+        }
+    }
+
+    public void updateDownstreamLag(long totalLag, long queueAgeMs) {
+        downstreamConsumerLag.set(Math.max(0L, totalLag));
+        estimatedQueueAgeMs.set(Math.max(0L, queueAgeMs));
+    }
+
     public void recordCircuitRejected(int count) {
         circuitBreakerRejected.increment(count);
     }
@@ -145,6 +187,10 @@ public class RewardMetrics {
 
     public void recordDedupeLedgerRecovered() {
         dedupeLedgerRecovered.increment();
+    }
+
+    public void recordDedupeLedgerEmitLeaseLost() {
+        dedupeLedgerEmitLeaseLost.increment();
     }
 
     public void recordDedupeDuplicate() {
@@ -173,6 +219,14 @@ public class RewardMetrics {
 
     public void recordBloomHit() {
         bloomHit.increment();
+    }
+
+    public void recordDedupeBloomSaturated() {
+        bloomSaturated.increment();
+    }
+
+    public void recordDedupeBloomWarmupTruncated() {
+        bloomWarmupTruncated.increment();
     }
 
     public void recordWindowEmitted(long points) {
@@ -219,5 +273,27 @@ public class RewardMetrics {
 
     public void recordSnapshotRebuilt() {
         snapshotsRebuilt.increment();
+    }
+
+    public void recordReversalProcessed() {
+        reversalsProcessed.increment();
+    }
+
+    public void recordOutboxEnqueued(int count) {
+        if (count > 0) {
+            outboxEnqueued.increment(count);
+        }
+    }
+
+    public void recordOutboxRelayed(int count) {
+        if (count > 0) {
+            outboxRelayed.increment(count);
+        }
+    }
+
+    public void recordOutboxFailed(int count) {
+        if (count > 0) {
+            outboxFailed.increment(count);
+        }
     }
 }

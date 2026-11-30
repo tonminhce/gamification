@@ -4,6 +4,7 @@ import com.vnpt.einvoice.gamification.event.CompanyRewardDelta;
 import com.vnpt.einvoice.gamification.event.InvoiceIssuedEvent;
 import com.vnpt.einvoice.gamification.metrics.RewardMetrics;
 import com.vnpt.einvoice.gamification.streams.RewardTopology;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.apache.kafka.common.serialization.Serdes;
 import org.apache.kafka.streams.StreamsConfig;
 import org.apache.kafka.streams.TestInputTopic;
@@ -26,11 +27,13 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @Testcontainers
@@ -207,5 +210,47 @@ class RedisLwtDedupeLedgerIntegrationTest {
                 DedupeLedger.ClaimStatus.DUPLICATE_EMITTED,
                 ledger.claim("INV-B-RECOVER", "CO-2", "0:101", Instant.now(), Duration.ofMinutes(5)).status()
         );
+    }
+
+    @Test
+    void bindsDeltaIdAndPreservesStoredDeltaIdAcrossExpiredLeaseTakeoverAndTracksLostEmitLease() throws Exception {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        RewardMetrics metrics = new RewardMetrics(registry);
+        RedisLwtDedupeLedger ledger = new RedisLwtDedupeLedger(redisTemplate, 120L, metrics);
+        Instant t0 = Instant.now();
+
+        DedupeLedger.ClaimResult first = ledger.claim("INV-BIND-1", "CO-1", "0:10", t0, Duration.ofMinutes(5));
+        assertEquals(DedupeLedger.ClaimStatus.CLAIMED_NEW, first.status());
+        assertFalse(first.hasStoredDeltaId());
+
+        String originalDeltaId = "ext:0:1000:CO-1:10:11";
+        Map<String, DedupeLedger.BoundDelta> bound = ledger.bindDeltaBatchWithPoints(List.of(
+                new DedupeLedger.BindDeltaRequest("INV-BIND-1", "0:10", originalDeltaId, 20L)
+        ));
+        assertEquals(originalDeltaId, bound.get("INV-BIND-1").deltaId());
+        assertEquals(20L, bound.get("INV-BIND-1").deltaPoints());
+
+        // Lease expires -> recovering worker claims from new source 0:11 and recovers the exact bound deltaId and deltaPoints
+        Thread.sleep(150L);
+        DedupeLedger.ClaimResult recovered = ledger.claim("INV-BIND-1", "CO-1", "0:11", Instant.now(), Duration.ofMinutes(5));
+        assertEquals(DedupeLedger.ClaimStatus.RECOVERABLE_CLAIMED_UNEMITTED, recovered.status());
+        assertEquals(originalDeltaId, recovered.storedDeltaId());
+        assertEquals(20L, recovered.storedDeltaPoints());
+
+        // Recovering caller calling BIND_DELTA with a different proposed ID and points preserves originalDeltaId and 20L
+        Map<String, DedupeLedger.BoundDelta> boundAfter = ledger.bindDeltaBatchWithPoints(List.of(
+                new DedupeLedger.BindDeltaRequest("INV-BIND-1", "0:11", "ext:0:1000:CO-1:11:11", 10L)
+        ));
+        assertEquals(originalDeltaId, boundAfter.get("INV-BIND-1").deltaId());
+        assertEquals(20L, boundAfter.get("INV-BIND-1").deltaPoints());
+
+        // Stale worker 0:10 attempts EMIT after 0:11 took over lease -> code 6 increments emit_lease_lost
+        ledger.markEmitted("INV-BIND-1", "0:10", Instant.now());
+        assertEquals(1.0, registry.counter("gamification.streams.dedupe.ledger.emit_lease_lost").count());
+
+        // Vanished key before EMIT throws loudly
+        assertThrows(IllegalStateException.class,
+                () -> ledger.markEmitted("INV-NONEXISTENT", "0:99", Instant.now()));
+        assertEquals(2.0, registry.counter("gamification.streams.dedupe.ledger.emit_lease_lost").count());
     }
 }

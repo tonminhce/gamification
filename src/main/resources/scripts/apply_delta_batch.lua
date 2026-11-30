@@ -48,17 +48,38 @@ local function chunkedSadd(bucketKey, ids, ttl)
     redis.call('EXPIRE', bucketKey, ttl)
 end
 
+local function clampedScoreAfter(scoreBefore, deltaPoints)
+    local raw = scoreBefore + deltaPoints
+    if raw < 0 then
+        return 0
+    end
+    return raw
+end
+
 local function verifyRecoveryScores(companies)
     for _, company in ipairs(companies) do
         local scoreValue = redis.call('ZSCORE', KEYS[1], company.companyId)
         local currentScore = scoreValue and tonumber(scoreValue) or 0
         local scoreBefore = tonumber(company.scoreBefore)
-        local scoreAfter = scoreBefore + tonumber(company.deltaPoints)
+        local scoreAfter = clampedScoreAfter(scoreBefore, tonumber(company.deltaPoints))
         if currentScore ~= scoreBefore and currentScore ~= scoreAfter then
             return redis.error_reply('partial delta batch requires reconciliation')
         end
     end
     return nil
+end
+
+local function applyCompanyUpdate(companyId, scoreBefore, deltaPoints)
+    local scoreAfter = clampedScoreAfter(scoreBefore, deltaPoints)
+    local appliedDelta = scoreAfter - scoreBefore
+    if appliedDelta == 0 then
+        return
+    end
+    if scoreAfter == 0 then
+        redis.call('ZADD', KEYS[1], 0, companyId)
+    else
+        redis.call('ZINCRBY', KEYS[1], appliedDelta, companyId)
+    end
 end
 
 local function applyBatch(batch, verifyBefore)
@@ -75,14 +96,16 @@ local function applyBatch(batch, verifyBefore)
     end
 
     for _, company in ipairs(batch.companies) do
+        local scoreBefore = tonumber(company.scoreBefore)
+        local deltaPoints = tonumber(company.deltaPoints)
         if verifyBefore then
             local scoreValue = redis.call('ZSCORE', KEYS[1], company.companyId)
             local currentScore = scoreValue and tonumber(scoreValue) or 0
-            if currentScore == tonumber(company.scoreBefore) then
-                redis.call('ZINCRBY', KEYS[1], company.deltaPoints, company.companyId)
+            if currentScore == scoreBefore then
+                applyCompanyUpdate(company.companyId, scoreBefore, deltaPoints)
             end
         else
-            redis.call('ZINCRBY', KEYS[1], company.deltaPoints, company.companyId)
+            applyCompanyUpdate(company.companyId, scoreBefore, deltaPoints)
         end
     end
     return nil
@@ -113,8 +136,8 @@ for index = 5, #ARGV, 5 do
     local offset = tonumber(ARGV[index])
     local deltaId = ARGV[index + 1]
     local points = tonumber(ARGV[index + 3])
-    if not points or points <= 0 then
-        return redis.error_reply('delta points must be positive')
+    if not points or points == 0 then
+        return redis.error_reply('delta points must be non-zero')
     end
     local bucketIdx = tonumber(ARGV[index + 4])
     if not bucketIdx or bucketIdx < 1 or bucketIdx > bucketCount then

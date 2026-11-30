@@ -47,9 +47,16 @@ public class KafkaConfig {
             @Value("${app.kafka.delta-topic}") String topic,
             @Value("${app.kafka.delta-partitions:${app.kafka.partitions:12}}") int deltaPartitions,
             @Value("${app.kafka.replication-factor:1}") int replicationFactor,
-            @Value("${app.kafka.min-insync-replicas:1}") int minInsyncReplicas
+            @Value("${app.kafka.min-insync-replicas:1}") int minInsyncReplicas,
+            @Value("${app.kafka.delta-retention-ms:604800000}") long deltaRetentionMs,
+            @Value("${app.reward.batch-marker-ttl-seconds:604800}") long markerTtlSeconds
     ) {
-        return buildTopic(topic, deltaPartitions, replicationFactor, minInsyncReplicas);
+        long clampedMarkerTtlSeconds = Math.max(1L, markerTtlSeconds);
+        long markerTtlMs = clampedMarkerTtlSeconds > Long.MAX_VALUE / 1_000L
+                ? Long.MAX_VALUE
+                : clampedMarkerTtlSeconds * 1_000L;
+        long effectiveRetentionMs = Math.max(Math.max(1_000L, deltaRetentionMs), markerTtlMs);
+        return buildTopic(topic, deltaPartitions, replicationFactor, minInsyncReplicas, effectiveRetentionMs);
     }
 
     @Bean
@@ -59,7 +66,7 @@ public class KafkaConfig {
             @Value("${app.kafka.replication-factor:1}") int replicationFactor,
             @Value("${app.kafka.min-insync-replicas:1}") int minInsyncReplicas
     ) {
-        return buildTopic(topic, dltPartitions, replicationFactor, minInsyncReplicas);
+        return buildTopic(topic, dltPartitions, replicationFactor, minInsyncReplicas, -1L);
     }
 
     @Bean
@@ -69,7 +76,7 @@ public class KafkaConfig {
             @Value("${app.kafka.replication-factor:1}") int replicationFactor,
             @Value("${app.kafka.min-insync-replicas:1}") int minInsyncReplicas
     ) {
-        return buildTopic(topic, dltPartitions, replicationFactor, minInsyncReplicas);
+        return buildTopic(topic, dltPartitions, replicationFactor, minInsyncReplicas, -1L);
     }
 
     private static NewTopic buildTopic(
@@ -78,11 +85,24 @@ public class KafkaConfig {
             int replicationFactor,
             int minInsyncReplicas
     ) {
+        return buildTopic(name, partitions, replicationFactor, minInsyncReplicas, -1L);
+    }
+
+    private static NewTopic buildTopic(
+            String name,
+            int partitions,
+            int replicationFactor,
+            int minInsyncReplicas,
+            long retentionMs
+    ) {
         TopicBuilder builder = TopicBuilder.name(name)
                 .partitions(Math.max(1, partitions))
                 .replicas(Math.max(1, replicationFactor));
         if (minInsyncReplicas > 1) {
             builder.config(TopicConfig.MIN_IN_SYNC_REPLICAS_CONFIG, Integer.toString(minInsyncReplicas));
+        }
+        if (retentionMs > 0L) {
+            builder.config(TopicConfig.RETENTION_MS_CONFIG, Long.toString(retentionMs));
         }
         return builder.build();
     }

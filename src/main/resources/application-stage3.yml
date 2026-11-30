@@ -1,22 +1,35 @@
-# Production Stage 3 profile (64 partitions, RF3, minISR 2, standby replicas, high-capacity tuning)
+# Production Stage 3 profile (64 partitions, RF3, minISR 2, standby replicas, broker-ack durability,
+# lifetime authoritative ledger, security & tenant auth, backpressure admission control)
 spring:
   kafka:
+    security:
+      protocol: ${KAFKA_SECURITY_PROTOCOL:PLAINTEXT}
     producer:
       acks: all
       batch-size: 131072
       linger-ms: 5
       buffer-memory: 134217728
       properties:
-        delivery.timeout.ms: 4500
-        request.timeout.ms: 2000
+        delivery.timeout.ms: 10000
+        request.timeout.ms: 3000
     consumer:
       max-poll-records: 5000
     listener:
       concurrency: 16
 
 app:
+  ingress:
+    simulation-enabled: ${APP_INGRESS_SIMULATION_ENABLED:false}
+  security:
+    enabled: ${APP_SECURITY_ENABLED:true}
+    service-token: ${APP_SERVICE_TOKEN:}
+    hmac-secret: ${APP_SECURITY_HMAC_SECRET:}
+    require-hmac-on-ingress: ${APP_SECURITY_REQUIRE_HMAC:false}
+    protect-actuator: ${APP_SECURITY_PROTECT_ACTUATOR:true}
+    rate-limit-per-second: ${APP_SECURITY_RATE_LIMIT_PER_SEC:10000}
   admin:
-    token: ${APP_ADMIN_TOKEN:stage3-admin-token-change-in-prod}
+    token: ${APP_ADMIN_TOKEN:}
+    require-token: true
   kafka:
     partitions: ${APP_KAFKA_PARTITIONS:64}
     delta-partitions: ${APP_KAFKA_DELTA_PARTITIONS:${APP_KAFKA_PARTITIONS:64}}
@@ -29,22 +42,41 @@ app:
     commit-interval-ms: 500
     cache-max-bytes-mb: 64
     rocksdb-block-cache-mb: 512
-    rocksdb-write-buffer-mb: 32
-    bloom-warmup-max-keys: 2000000
+    rocksdb-write-buffer-mb: 16
+    rocksdb-max-write-buffer-number: 2
+    bloom-warmup-max-keys: 8000000
+    partition-guard-enabled: true
+    allow-partition-change: false
   dedupe:
     mode: ${APP_DEDUPE_MODE:streams-rocksdb}
-    claim-lease-ms: 5000
+    claim-lease-ms: 25000
     retention-ms: 86400000
     max-future-skew-ms: 300000
-    bloom-expected-insertions: 4000000
+    bloom-expected-insertions: 16000000
     bloom-buckets: 12
     external-batch-max-poll: 1000
+  ledger:
+    authoritative-enabled: ${APP_LEDGER_AUTHORITATIVE_ENABLED:true}
+    authoritative-discount-enabled: ${APP_LEDGER_AUTHORITATIVE_DISCOUNT_ENABLED:true}
+    lifetime-dedupe-enabled: ${APP_LEDGER_LIFETIME_DEDUPE_ENABLED:true}
+    dir: ${APP_LEDGER_DIR:/var/lib/gamification/reward-ledger}
+    sync-writes: ${APP_LEDGER_SYNC_WRITES:true}
   ingest:
     max-in-flight: 400000
-    ack-mode: ${APP_INGEST_ACK_MODE:async}
-    ack-timeout-ms: 5000
+    ack-mode: ${APP_INGEST_ACK_MODE:broker-ack}
+    ack-timeout-ms: 11000
+    backpressure:
+      enabled: ${APP_INGEST_BACKPRESSURE_ENABLED:true}
+      max-consumer-lag: ${APP_INGEST_MAX_CONSUMER_LAG:500000}
+      max-queue-age-ms: ${APP_INGEST_MAX_QUEUE_AGE_MS:10000}
+      poll-interval-ms: 1000
+      baseline-drain-rate: 130000
     circuit-breaker:
       enabled: true
       failure-threshold: 25
       open-duration-ms: 5000
       half-open-max-probes: 5
+  leaderboard:
+    shards: ${APP_LEADERBOARD_SHARDS:16}
+    top-cache-ttl-ms: 50
+    stale-max-ms: 5000

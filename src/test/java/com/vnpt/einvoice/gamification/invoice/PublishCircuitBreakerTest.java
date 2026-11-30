@@ -15,8 +15,13 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.SendResult;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -255,5 +260,73 @@ class PublishCircuitBreakerTest {
         assertTrue(elapsedMs < 1_000L, "Expected fast failure on partial error, took " + elapsedMs + "ms");
 
         stalled.complete(null);
+    }
+
+    @Test
+    void concurrentEpochTransitionsPreserveNewWindowFailuresWithoutStaleResetRaces() throws Exception {
+        PublishCircuitBreaker breaker = new PublishCircuitBreaker(true, 4, 50L, 2, 8, 50);
+        int workers = 8;
+        int rounds = 4;
+
+        try (var pool = Executors.newFixedThreadPool(workers)) {
+            for (int r = 0; r < rounds; r++) {
+                // Force breaker OPEN via current CLOSED epoch
+                for (int i = 0; i < 4; i++) {
+                    PublishCircuitBreaker.Permit p = breaker.acquirePermission();
+                    if (p.allowed()) {
+                        breaker.recordFailure(p.epoch());
+                    }
+                }
+                assertEquals(PublishCircuitBreaker.State.OPEN, breaker.currentState());
+                Thread.sleep(65L);
+
+                // Race concurrent threads acquiring HALF_OPEN probes and recording successes/stale failures
+                CountDownLatch startLatch = new CountDownLatch(1);
+                List<Future<?>> futures = new ArrayList<>();
+                AtomicInteger probeSuccesses = new AtomicInteger();
+                long openEpoch = breaker.snapshot().epoch();
+                for (int w = 0; w < workers; w++) {
+                    final int idx = w;
+                    futures.add(pool.submit(() -> {
+                        startLatch.await();
+                        // Deliberately inject stale failures from old epoch alongside real probe completions
+                        breaker.recordFailure(openEpoch);
+                        PublishCircuitBreaker.Permit permit = breaker.acquirePermission();
+                        if (permit.allowed()) {
+                            breaker.recordSuccess(permit.epoch());
+                            probeSuccesses.incrementAndGet();
+                        } else if (idx % 2 == 0) {
+                            breaker.recordFailure(openEpoch);
+                        }
+                        return null;
+                    }));
+                }
+                startLatch.countDown();
+                for (Future<?> f : futures) {
+                    f.get();
+                }
+
+                // After >=2 half-open probe successes, circuit must transition cleanly to CLOSED
+                assertEquals(PublishCircuitBreaker.State.CLOSED, breaker.currentState());
+                assertTrue(probeSuccesses.get() >= 2);
+
+                // Immediately record 4 fresh failures in the new CLOSED epoch — zero stale reset may erase them!
+                long closedEpoch = breaker.snapshot().epoch();
+                for (int i = 0; i < 4; i++) {
+                    breaker.recordFailure(closedEpoch);
+                }
+                assertEquals(PublishCircuitBreaker.State.OPEN, breaker.currentState(),
+                        "Round " + r + " failed to trip OPEN on 4 fresh failures in new CLOSED epoch");
+
+                // Recover back to CLOSED for next round
+                Thread.sleep(65L);
+                for (int i = 0; i < 2; i++) {
+                    PublishCircuitBreaker.Permit probe = breaker.acquirePermission();
+                    assertTrue(probe.allowed());
+                    breaker.recordSuccess(probe.epoch());
+                }
+                assertEquals(PublishCircuitBreaker.State.CLOSED, breaker.currentState());
+            }
+        }
     }
 }

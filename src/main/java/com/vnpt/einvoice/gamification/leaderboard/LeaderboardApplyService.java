@@ -1,6 +1,7 @@
 package com.vnpt.einvoice.gamification.leaderboard;
 
 import com.vnpt.einvoice.gamification.event.CompanyRewardDelta;
+import com.vnpt.einvoice.gamification.event.EventValidation;
 import com.vnpt.einvoice.gamification.metrics.RewardMetrics;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -24,7 +25,8 @@ import java.util.Map;
 /**
  * Applies idempotent company reward delta batches to Redis using an atomic Lua script
  * with cluster-safe rebuild-lock fencing, per-partition PENDING recovery, partition offset
- * checkpointing, bounded sub-batch chunking, and daily-bucketed TTL processed-delta Sets.
+ * checkpointing, bounded sub-batch chunking, daily-bucketed TTL processed-delta Sets, and
+ * optional multi-shard fan-out across {@link LeaderboardKeyspace#shardCount()} Redis slots.
  */
 @Service
 public class LeaderboardApplyService {
@@ -42,9 +44,8 @@ public class LeaderboardApplyService {
     private final StringRedisTemplate redisTemplate;
     private final LeaderboardKeyspace keyspace;
     private final byte[] script;
-    private final byte[] leaderboardKeyBytes;
-    private final byte[] rebuildLockKeyBytes;
     private final byte[] markerTtlBytes;
+    private final long markerTtlSeconds;
     private final int maxLuaBatchDeltas;
     private final RewardMetrics metrics;
     private volatile String scriptSha;
@@ -84,9 +85,8 @@ public class LeaderboardApplyService {
     ) {
         this.redisTemplate = redisTemplate;
         this.keyspace = keyspace;
-        this.leaderboardKeyBytes = SERIALIZER.serialize(keyspace.leaderboardKey());
-        this.rebuildLockKeyBytes = SERIALIZER.serialize(keyspace.rebuildLockKey());
-        this.markerTtlBytes = encodeAsciiLong(Math.max(1L, markerTtlSeconds));
+        this.markerTtlSeconds = Math.max(1L, markerTtlSeconds);
+        this.markerTtlBytes = encodeAsciiLong(this.markerTtlSeconds);
         this.maxLuaBatchDeltas = Math.max(1, maxLuaBatchDeltas);
         this.metrics = metrics != null ? metrics : RewardMetrics.noop();
 
@@ -96,14 +96,39 @@ public class LeaderboardApplyService {
         this.script = redisScript.getScriptAsString().getBytes(StandardCharsets.UTF_8);
     }
 
+    public LeaderboardApplyService forKeyspace(LeaderboardKeyspace targetKeyspace) {
+        return new LeaderboardApplyService(redisTemplate, targetKeyspace, markerTtlSeconds, maxLuaBatchDeltas, metrics);
+    }
+
     public int applyDeltas(List<CompanyRewardDelta> deltas, String markerId) {
         if (deltas.isEmpty()) {
             return 0;
         }
+        if (keyspace.shardCount() <= 1) {
+            int totalApplied = 0;
+            for (int start = 0; start < deltas.size(); start += maxLuaBatchDeltas) {
+                List<CompanyRewardDelta> chunk = deltas.subList(start, Math.min(deltas.size(), start + maxLuaBatchDeltas));
+                totalApplied += applyInternal(keyspace, chunk.size(), chunk, null, markerId, -1L, "");
+            }
+            return totalApplied;
+        }
+
+        Map<Integer, List<CompanyRewardDelta>> byShard = new LinkedHashMap<>();
+        for (CompanyRewardDelta delta : deltas) {
+            if (!EventValidation.isValidDelta(delta)) {
+                throw new IllegalArgumentException("Invalid CompanyRewardDelta in sharded batch");
+            }
+            int shard = keyspace.shardForCompany(delta.companyId());
+            byShard.computeIfAbsent(shard, ignored -> new ArrayList<>()).add(delta);
+        }
         int totalApplied = 0;
-        for (int start = 0; start < deltas.size(); start += maxLuaBatchDeltas) {
-            List<CompanyRewardDelta> chunk = deltas.subList(start, Math.min(deltas.size(), start + maxLuaBatchDeltas));
-            totalApplied += applyInternal(chunk.size(), chunk, null, markerId, -1L, "");
+        for (Map.Entry<Integer, List<CompanyRewardDelta>> entry : byShard.entrySet()) {
+            LeaderboardKeyspace shardKs = keyspace.shard(entry.getKey());
+            List<CompanyRewardDelta> shardDeltas = entry.getValue();
+            for (int start = 0; start < shardDeltas.size(); start += maxLuaBatchDeltas) {
+                List<CompanyRewardDelta> chunk = shardDeltas.subList(start, Math.min(shardDeltas.size(), start + maxLuaBatchDeltas));
+                totalApplied += applyInternal(shardKs, chunk.size(), chunk, null, markerId, -1L, "");
+            }
         }
         return totalApplied;
     }
@@ -124,6 +149,34 @@ public class LeaderboardApplyService {
             return 0;
         }
         String effectiveToken = lockToken != null ? lockToken : "";
+        if (keyspace.shardCount() <= 1) {
+            return applyChunkedToKeyspace(keyspace, records, markerId, effectiveToken);
+        }
+
+        Map<Integer, List<ConsumerRecord<String, CompanyRewardDelta>>> byShard = new LinkedHashMap<>();
+        for (ConsumerRecord<String, CompanyRewardDelta> record : records) {
+            CompanyRewardDelta delta = record.value();
+            if (!EventValidation.isValidDelta(delta)) {
+                throw new IllegalArgumentException("Invalid CompanyRewardDelta in sharded batch");
+            }
+            int shard = keyspace.shardForCompany(delta.companyId());
+            byShard.computeIfAbsent(shard, ignored -> new ArrayList<>()).add(record);
+        }
+
+        int totalApplied = 0;
+        for (Map.Entry<Integer, List<ConsumerRecord<String, CompanyRewardDelta>>> entry : byShard.entrySet()) {
+            LeaderboardKeyspace shardKs = keyspace.shard(entry.getKey());
+            totalApplied += applyChunkedToKeyspace(shardKs, entry.getValue(), markerId, effectiveToken);
+        }
+        return totalApplied;
+    }
+
+    private int applyChunkedToKeyspace(
+            LeaderboardKeyspace targetKs,
+            List<ConsumerRecord<String, CompanyRewardDelta>> records,
+            String markerId,
+            String effectiveToken
+    ) {
         int totalApplied = 0;
         for (int start = 0; start < records.size(); start += maxLuaBatchDeltas) {
             List<ConsumerRecord<String, CompanyRewardDelta>> chunk =
@@ -134,12 +187,12 @@ public class LeaderboardApplyService {
                     maxOffset = record.offset();
                 }
             }
-            totalApplied += applyInternal(chunk.size(), null, chunk, markerId, maxOffset, effectiveToken);
+            totalApplied += applyInternal(targetKs, chunk.size(), null, chunk, markerId, maxOffset, effectiveToken);
         }
         return totalApplied;
     }
 
-    List<String> scriptKeysForMarker(String markerId, List<Long> epochDays) {
+    public List<String> scriptKeysForMarker(String markerId, List<Long> epochDays) {
         List<String> keys = new ArrayList<>(4 + epochDays.size());
         keys.add(keyspace.leaderboardKey());
         keys.add(keyspace.deltaBatchKey(markerId));
@@ -152,6 +205,7 @@ public class LeaderboardApplyService {
     }
 
     private int applyInternal(
+            LeaderboardKeyspace targetKs,
             int count,
             List<CompanyRewardDelta> directDeltas,
             List<ConsumerRecord<String, CompanyRewardDelta>> records,
@@ -159,6 +213,9 @@ public class LeaderboardApplyService {
             long batchMaxOffset,
             String lockToken
     ) {
+        if (markerId == null || markerId.isBlank()) {
+            throw new IllegalArgumentException("markerId must not be blank");
+        }
         long startNanos = System.nanoTime();
         long fallbackDay = Instant.now().getEpochSecond() / SECONDS_PER_DAY;
 
@@ -169,8 +226,8 @@ public class LeaderboardApplyService {
 
         for (int i = 0; i < count; i++) {
             CompanyRewardDelta delta = directDeltas != null ? directDeltas.get(i) : records.get(i).value();
-            if (delta == null) {
-                continue;
+            if (!EventValidation.isValidDelta(delta)) {
+                throw new IllegalArgumentException("Invalid CompanyRewardDelta at batch index " + i);
             }
             Instant windowStart = delta.windowStart();
             long epochDay = windowStart != null ? windowStart.getEpochSecond() / SECONDS_PER_DAY : fallbackDay;
@@ -179,7 +236,7 @@ public class LeaderboardApplyService {
             if (existingIdx != null) {
                 bucketIdx = existingIdx;
             } else {
-                bucketKeys.add(SERIALIZER.serialize(keyspace.processedDeltaBucketKey(epochDay)));
+                bucketKeys.add(SERIALIZER.serialize(targetKs.processedDeltaBucketKey(epochDay)));
                 bucketIdx = bucketKeys.size();
                 bucketIndexByDay.put(epochDay, bucketIdx);
             }
@@ -192,6 +249,7 @@ public class LeaderboardApplyService {
 
         int fixedKeyCount = 4 + bucketKeys.size();
         byte[][] keysAndArgs = buildKeysAndArgs(
+                targetKs,
                 fixedKeyCount,
                 bucketKeys,
                 markerId,
@@ -199,8 +257,7 @@ public class LeaderboardApplyService {
                 lockToken,
                 directDeltas,
                 records,
-                bucketIndices,
-                validCount
+                bucketIndices
         );
 
         int applied = executeWithNoscriptRetry(fixedKeyCount, keysAndArgs);
@@ -209,6 +266,7 @@ public class LeaderboardApplyService {
     }
 
     private byte[][] buildKeysAndArgs(
+            LeaderboardKeyspace targetKs,
             int fixedKeyCount,
             List<byte[]> bucketKeys,
             String markerId,
@@ -216,17 +274,18 @@ public class LeaderboardApplyService {
             String lockToken,
             List<CompanyRewardDelta> directDeltas,
             List<ConsumerRecord<String, CompanyRewardDelta>> records,
-            int[] bucketIndices,
-            int validCount
+            int[] bucketIndices
     ) {
+        int total = directDeltas != null ? directDeltas.size() : records.size();
+        int validCount = bucketIndices.length;
         int argCount = 4 + validCount * 5;
         byte[][] keysAndArgs = new byte[fixedKeyCount + argCount][];
 
         int pos = 0;
-        keysAndArgs[pos++] = leaderboardKeyBytes;
-        keysAndArgs[pos++] = SERIALIZER.serialize(keyspace.deltaBatchKey(markerId));
-        keysAndArgs[pos++] = SERIALIZER.serialize(keyspace.checkpointKey(markerId));
-        keysAndArgs[pos++] = rebuildLockKeyBytes;
+        keysAndArgs[pos++] = SERIALIZER.serialize(targetKs.leaderboardKey());
+        keysAndArgs[pos++] = SERIALIZER.serialize(targetKs.deltaBatchKey(markerId));
+        keysAndArgs[pos++] = SERIALIZER.serialize(targetKs.checkpointKey(markerId));
+        keysAndArgs[pos++] = SERIALIZER.serialize(targetKs.rebuildLockKey());
         for (byte[] bucketKey : bucketKeys) {
             keysAndArgs[pos++] = bucketKey;
         }
@@ -237,7 +296,6 @@ public class LeaderboardApplyService {
         keysAndArgs[pos++] = (lockToken == null || lockToken.isEmpty()) ? EMPTY_BYTES : SERIALIZER.serialize(lockToken);
 
         int idxPos = 0;
-        int total = directDeltas != null ? directDeltas.size() : records.size();
         for (int i = 0; i < total; i++) {
             long offset;
             CompanyRewardDelta delta;
@@ -307,7 +365,7 @@ public class LeaderboardApplyService {
         return sha;
     }
 
-    static byte[] encodeAsciiLong(long value) {
+    public static byte[] encodeAsciiLong(long value) {
         if (value == 0L) {
             return ZERO_BYTES;
         }

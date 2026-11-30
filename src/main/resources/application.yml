@@ -41,8 +41,8 @@ spring:
         spring.json.trusted.packages: com.vnpt.einvoice.gamification.event
         isolation.level: read_committed
         max.poll.interval.ms: 300000
-        fetch.min.bytes: 65536
-        fetch.max.wait.ms: 50
+        fetch.min-bytes: 65536
+        fetch.max-wait-ms: 50
     listener:
       ack-mode: BATCH
       concurrency: 12
@@ -83,8 +83,18 @@ app:
     streams-enabled: ${APP_ROLES_STREAMS_ENABLED:true}
     projector-enabled: ${APP_ROLES_PROJECTOR_ENABLED:true}
     admin-enabled: ${APP_ROLES_ADMIN_ENABLED:true}
+  ingress:
+    simulation-enabled: ${APP_INGRESS_SIMULATION_ENABLED:true}
+  security:
+    enabled: ${APP_SECURITY_ENABLED:false}
+    service-token: ${APP_SERVICE_TOKEN:}
+    hmac-secret: ${APP_SECURITY_HMAC_SECRET:}
+    require-hmac-on-ingress: ${APP_SECURITY_REQUIRE_HMAC:false}
+    protect-actuator: ${APP_SECURITY_PROTECT_ACTUATOR:false}
+    rate-limit-per-second: ${APP_SECURITY_RATE_LIMIT_PER_SEC:50000}
   admin:
     token: ${APP_ADMIN_TOKEN:}
+    require-token: ${APP_ADMIN_REQUIRE_TOKEN:false}
   kafka:
     topic: invoice-events
     delta-topic: company-reward-deltas
@@ -92,6 +102,7 @@ app:
     delta-dlt-topic: company-reward-deltas.DLT
     partitions: 12
     delta-partitions: ${app.kafka.partitions}
+    delta-retention-ms: 604800000
     dlt-partitions: 1
     replication-factor: 1
     min-insync-replicas: 1
@@ -103,15 +114,30 @@ app:
     cache-max-bytes-mb: 64
     rocksdb-block-cache-mb: 256
     rocksdb-write-buffer-mb: 16
+    rocksdb-max-write-buffer-number: 3
     bloom-warmup-max-keys: 2000000
+    repartition-by-company: ${APP_STREAMS_REPARTITION_BY_COMPANY:false}
+    partition-guard-enabled: ${APP_STREAMS_PARTITION_GUARD:true}
+    allow-partition-change: ${APP_STREAMS_ALLOW_PARTITION_CHANGE:false}
   dedupe:
     mode: ${APP_DEDUPE_MODE:streams-rocksdb}
     claim-lease-ms: 5000
     retention-ms: 86400000
+    segment-interval-ms: 0
     max-future-skew-ms: 300000
     bloom-expected-insertions: 4000000
     bloom-buckets: 12
     external-batch-max-poll: 1000
+  ledger:
+    authoritative-enabled: ${APP_LEDGER_AUTHORITATIVE_ENABLED:false}
+    authoritative-discount-enabled: ${APP_LEDGER_AUTHORITATIVE_DISCOUNT_ENABLED:false}
+    lifetime-dedupe-enabled: ${APP_LEDGER_LIFETIME_DEDUPE_ENABLED:false}
+    dir: ${APP_LEDGER_DIR:./data/reward-ledger}
+    sync-writes: ${APP_LEDGER_SYNC_WRITES:false}
+  outbox:
+    enabled: ${APP_OUTBOX_ENABLED:false}
+    journal-path: ${APP_OUTBOX_JOURNAL_PATH:./data/outbox/outbox.wal}
+    relay-interval-ms: 500
   window:
     size-ms: 500
     punctuation-ms: 100
@@ -119,6 +145,12 @@ app:
     max-in-flight: 200000
     ack-mode: ${APP_INGEST_ACK_MODE:async}
     ack-timeout-ms: 5000
+    backpressure:
+      enabled: ${APP_INGEST_BACKPRESSURE_ENABLED:false}
+      max-consumer-lag: ${APP_INGEST_MAX_CONSUMER_LAG:500000}
+      max-queue-age-ms: ${APP_INGEST_MAX_QUEUE_AGE_MS:10000}
+      poll-interval-ms: 1000
+      baseline-drain-rate: 100000
     circuit-breaker:
       enabled: true
       failure-threshold: 20
@@ -128,6 +160,7 @@ app:
     namespace: "einv:{leaderboard}"
     key: "${app.leaderboard.namespace}:board"
     processed-delta-set: "${app.leaderboard.namespace}:processed-deltas"
+    shards: ${APP_LEADERBOARD_SHARDS:1}
     top-cache-ttl-ms: 50
     stale-max-ms: 5000
   reward:

@@ -2,6 +2,8 @@ package com.vnpt.einvoice.gamification.invoice;
 
 import com.vnpt.einvoice.gamification.api.InvoiceAcceptedResponse;
 import com.vnpt.einvoice.gamification.api.InvoiceBatchAcceptedResponse;
+import com.vnpt.einvoice.gamification.api.InvoiceCancellationRequest;
+import com.vnpt.einvoice.gamification.api.InvoiceDeliveryStatus;
 import com.vnpt.einvoice.gamification.api.InvoiceSimulationRequest;
 import com.vnpt.einvoice.gamification.event.InvoiceIssuedEvent;
 import com.vnpt.einvoice.gamification.exception.EventPublishException;
@@ -59,6 +61,8 @@ public class InvoiceEventPublisher {
     private final PublishCircuitBreaker circuitBreaker;
     private final AckMode ackMode;
     private final long ackTimeoutMs;
+    private final IngressBackpressureGuard backpressureGuard;
+    private final OutboxService outboxService;
 
     public InvoiceEventPublisher(
             KafkaTemplate<String, InvoiceIssuedEvent> kafkaTemplate,
@@ -85,13 +89,39 @@ public class InvoiceEventPublisher {
             AckMode ackMode,
             long ackTimeoutMs
     ) {
+        this(
+                kafkaTemplate,
+                topic,
+                maxInFlight,
+                metrics,
+                circuitBreaker,
+                ackMode,
+                ackTimeoutMs,
+                IngressBackpressureGuard.noop(),
+                OutboxService.disabled()
+        );
+    }
+
+    public InvoiceEventPublisher(
+            KafkaTemplate<String, InvoiceIssuedEvent> kafkaTemplate,
+            String topic,
+            int maxInFlight,
+            RewardMetrics metrics,
+            PublishCircuitBreaker circuitBreaker,
+            AckMode ackMode,
+            long ackTimeoutMs,
+            IngressBackpressureGuard backpressureGuard,
+            OutboxService outboxService
+    ) {
         this.kafkaTemplate = kafkaTemplate;
         this.topic = topic;
         this.inFlightPermits = new Semaphore(Math.max(1, maxInFlight));
-        this.metrics = metrics;
+        this.metrics = metrics != null ? metrics : RewardMetrics.noop();
         this.circuitBreaker = circuitBreaker != null ? circuitBreaker : PublishCircuitBreaker.noop();
         this.ackMode = ackMode != null ? ackMode : AckMode.ASYNC;
         this.ackTimeoutMs = Math.max(100L, ackTimeoutMs);
+        this.backpressureGuard = backpressureGuard != null ? backpressureGuard : IngressBackpressureGuard.noop();
+        this.outboxService = outboxService != null ? outboxService : OutboxService.disabled();
     }
 
     @Autowired
@@ -108,7 +138,9 @@ public class InvoiceEventPublisher {
             @Value("${app.ingest.circuit-breaker.open-duration-ms:5000}") long cbOpenDurationMs,
             @Value("${app.ingest.circuit-breaker.half-open-max-probes:5}") int cbHalfOpenProbes,
             @Value("${app.ingest.circuit-breaker.sliding-window-size:0}") int cbSlidingWindowSize,
-            @Value("${app.ingest.circuit-breaker.failure-rate-threshold-pct:50}") int cbFailureRatePct
+            @Value("${app.ingest.circuit-breaker.failure-rate-threshold-pct:50}") int cbFailureRatePct,
+            @Autowired(required = false) IngressBackpressureGuard backpressureGuard,
+            @Autowired(required = false) OutboxService outboxService
     ) {
         this(
                 kafkaTemplate,
@@ -124,7 +156,9 @@ public class InvoiceEventPublisher {
                         cbFailureRatePct
                 ),
                 AckMode.parse(ackMode),
-                ackTimeoutMs
+                ackTimeoutMs,
+                backpressureGuard,
+                outboxService
         );
         if (this.ackMode == AckMode.BROKER_ACK && this.ackTimeoutMs < deliveryTimeoutMs) {
             log.warn("app.ingest.ack-timeout-ms ({}) is lower than Kafka delivery.timeout.ms ({}); "
@@ -142,6 +176,24 @@ public class InvoiceEventPublisher {
     }
 
     public InvoiceAcceptedResponse publish(InvoiceSimulationRequest request) {
+        return publishLifecycleEvent(buildEvent(request, Instant.now()));
+    }
+
+    public InvoiceAcceptedResponse publishCancellation(InvoiceCancellationRequest request) {
+        InvoiceIssuedEvent event = new InvoiceIssuedEvent(
+                fastUuid(),
+                InvoiceIssuedEvent.CANCELLED_TYPE,
+                InvoiceIssuedEvent.SCHEMA_VERSION,
+                request.invoiceId(),
+                request.companyId(),
+                Instant.now(),
+                -InvoiceIssuedEvent.DEFAULT_AWARD_POINTS
+        );
+        return publishLifecycleEvent(event);
+    }
+
+    private InvoiceAcceptedResponse publishLifecycleEvent(InvoiceIssuedEvent event) {
+        backpressureGuard.checkAdmission(1);
         if (!inFlightPermits.tryAcquire()) {
             metrics.recordRejectedOverload(1);
             throw new OverloadException("Ingestion queue saturated; retry shortly");
@@ -153,8 +205,8 @@ public class InvoiceEventPublisher {
             throw new OverloadException("Kafka publish circuit breaker is OPEN; retry shortly");
         }
 
+        outboxService.appendPending(event);
         long epoch = permit.epoch();
-        InvoiceIssuedEvent event = buildEvent(request, Instant.now());
         long startNanos = System.nanoTime();
         AtomicBoolean circuitRecorded = new AtomicBoolean(false);
         CompletableFuture<SendResult<String, InvoiceIssuedEvent>> future;
@@ -166,13 +218,17 @@ public class InvoiceEventPublisher {
                     if (circuitRecorded.compareAndSet(false, true)) {
                         circuitBreaker.recordFailure(epoch);
                     }
+                    outboxService.markStatus(event, InvoiceDeliveryStatus.FAILED, ex.getMessage());
                     metrics.recordPublishFailed();
                     log.error("Asynchronous Kafka publish failed for invoiceId={}", event.invoiceId(), ex);
                 } else {
                     if (circuitRecorded.compareAndSet(false, true)) {
                         circuitBreaker.recordSuccess(epoch);
                     }
-                    metrics.recordPublished(System.nanoTime() - startNanos);
+                    outboxService.markStatus(event, InvoiceDeliveryStatus.DURABLE, "Kafka broker acks=all durable");
+                    if (ackMode == AckMode.ASYNC) {
+                        metrics.recordPublished(System.nanoTime() - startNanos);
+                    }
                 }
             });
         } catch (KafkaException ex) {
@@ -180,6 +236,7 @@ public class InvoiceEventPublisher {
             if (circuitRecorded.compareAndSet(false, true)) {
                 circuitBreaker.recordFailure(epoch);
             }
+            outboxService.markStatus(event, InvoiceDeliveryStatus.FAILED, ex.getMessage());
             metrics.recordPublishFailed();
             throw new EventPublishException("Kafka rejected the invoice event", ex);
         } catch (Throwable t) {
@@ -192,19 +249,30 @@ public class InvoiceEventPublisher {
 
         if (ackMode == AckMode.BROKER_ACK) {
             awaitSingleAck(future, circuitRecorded, epoch);
+            metrics.recordPublished(System.nanoTime() - startNanos);
         }
 
         metrics.recordAccepted(1);
+        InvoiceDeliveryStatus responseStatus = (ackMode == AckMode.BROKER_ACK || outboxService.isEnabled())
+                ? InvoiceDeliveryStatus.DURABLE
+                : InvoiceDeliveryStatus.PUBLISHING;
         return new InvoiceAcceptedResponse(
-                request.invoiceId(),
-                request.companyId(),
+                event.invoiceId(),
+                event.companyId(),
                 event.eventId(),
-                ackMode == AckMode.BROKER_ACK ? "DURABLE" : "PUBLISHING"
+                responseStatus.name()
         );
     }
 
     public InvoiceBatchAcceptedResponse publishBatch(List<InvoiceSimulationRequest> requests) {
         int count = requests.size();
+        InvoiceDeliveryStatus responseStatus = (ackMode == AckMode.BROKER_ACK || outboxService.isEnabled())
+                ? InvoiceDeliveryStatus.DURABLE
+                : InvoiceDeliveryStatus.PUBLISHING;
+        if (count == 0) {
+            return new InvoiceBatchAcceptedResponse(0, responseStatus.name());
+        }
+        backpressureGuard.checkAdmission(count);
         if (!inFlightPermits.tryAcquire(count)) {
             metrics.recordRejectedOverload(count);
             throw new OverloadException("Ingestion queue saturated for batch; retry shortly");
@@ -219,63 +287,89 @@ public class InvoiceEventPublisher {
         long epoch = permit.epoch();
         Instant batchNow = Instant.now();
         long batchStartNanos = System.nanoTime();
+        List<InvoiceIssuedEvent> events = new ArrayList<>(count);
+        for (InvoiceSimulationRequest request : requests) {
+            events.add(buildEvent(request, batchNow));
+        }
+        outboxService.appendPendingBatch(events);
+
         AtomicInteger remaining = new AtomicInteger(count);
         AtomicInteger succeeded = new AtomicInteger();
         AtomicInteger failed = new AtomicInteger();
         AtomicReference<Throwable> firstAsyncError = new AtomicReference<>();
         AtomicBoolean circuitRecorded = new AtomicBoolean(false);
-        List<CompletableFuture<SendResult<String, InvoiceIssuedEvent>>> futures =
-                ackMode == AckMode.BROKER_ACK ? new ArrayList<>(count) : null;
+        CompletableFuture<Void> failFast = (ackMode == AckMode.BROKER_ACK) ? new CompletableFuture<>() : null;
         int dispatched = 0;
 
         try {
-            for (InvoiceSimulationRequest request : requests) {
-                InvoiceIssuedEvent event = buildEvent(request, batchNow);
+            for (InvoiceIssuedEvent event : events) {
                 CompletableFuture<SendResult<String, InvoiceIssuedEvent>> future =
                         kafkaTemplate.send(topic, event.invoiceId(), event);
                 future.whenComplete((result, ex) -> {
                     if (ex != null) {
                         failed.incrementAndGet();
                         firstAsyncError.compareAndSet(null, ex);
+                        outboxService.markStatus(event, InvoiceDeliveryStatus.FAILED, ex.getMessage());
+                        metrics.recordPublishFailed();
+                        if (failFast != null) {
+                            failFast.completeExceptionally(ex);
+                        }
                     } else {
                         succeeded.incrementAndGet();
+                        outboxService.markStatus(event, InvoiceDeliveryStatus.DURABLE, "Kafka broker acks=all durable");
                     }
                     if (remaining.decrementAndGet() == 0) {
+                        Throwable asyncErr = firstAsyncError.get();
                         finalizeBatchCompletion(
-                                count, succeeded.get(), failed.get(), firstAsyncError.get(),
+                                count, succeeded.get(), failed.get(), asyncErr,
                                 batchStartNanos, circuitRecorded, epoch);
+                        if (failFast != null) {
+                            if (asyncErr != null) {
+                                failFast.completeExceptionally(asyncErr);
+                            } else {
+                                failFast.complete(null);
+                            }
+                        }
                     }
                 });
-                if (futures != null) {
-                    futures.add(future);
-                }
                 dispatched++;
             }
         } catch (KafkaException ex) {
             if (circuitRecorded.compareAndSet(false, true)) {
                 circuitBreaker.recordFailure(epoch);
             }
+            if (failFast != null) {
+                failFast.completeExceptionally(ex);
+            }
             recordPartialDispatchFailure(count, dispatched, remaining, succeeded, failed,
                     firstAsyncError, batchStartNanos, circuitRecorded, epoch);
             throw new EventPublishException("Kafka rejected the invoice batch", ex);
         } catch (Throwable t) {
-            if (circuitRecorded.compareAndSet(false, true)) {
-                circuitBreaker.recordFailure(epoch);
+            if (dispatched == 0) {
+                inFlightPermits.release(count);
+                if (circuitRecorded.compareAndSet(false, true)) {
+                    circuitBreaker.releaseUnacquiredProbe(epoch);
+                }
+            } else {
+                if (circuitRecorded.compareAndSet(false, true)) {
+                    circuitBreaker.recordFailure(epoch);
+                }
+                if (failFast != null) {
+                    failFast.completeExceptionally(t);
+                }
+                recordPartialDispatchFailure(count, dispatched, remaining, succeeded, failed,
+                        firstAsyncError, batchStartNanos, circuitRecorded, epoch);
             }
-            recordPartialDispatchFailure(count, dispatched, remaining, succeeded, failed,
-                    firstAsyncError, batchStartNanos, circuitRecorded, epoch);
             throw t;
         }
 
-        if (futures != null) {
-            awaitBatchAck(futures, circuitRecorded, epoch);
+        if (failFast != null) {
+            awaitBatchAck(failFast, circuitRecorded, epoch);
+            metrics.recordBatchPublished(count, System.nanoTime() - batchStartNanos);
         }
 
         metrics.recordAccepted(count);
-        return new InvoiceBatchAcceptedResponse(
-                count,
-                ackMode == AckMode.BROKER_ACK ? "DURABLE" : "PUBLISHING"
-        );
+        return new InvoiceBatchAcceptedResponse(count, responseStatus.name());
     }
 
     private void awaitSingleAck(CompletableFuture<?> future, AtomicBoolean circuitRecorded, long epoch) {
@@ -296,26 +390,10 @@ public class InvoiceEventPublisher {
     }
 
     private void awaitBatchAck(
-            List<CompletableFuture<SendResult<String, InvoiceIssuedEvent>>> futures,
+            CompletableFuture<Void> failFast,
             AtomicBoolean circuitRecorded,
             long epoch
     ) {
-        CompletableFuture<Void> allDone = CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new));
-        CompletableFuture<Void> failFast = new CompletableFuture<>();
-        allDone.whenComplete((ignored, ex) -> {
-            if (ex != null) {
-                failFast.completeExceptionally(ex);
-            } else {
-                failFast.complete(null);
-            }
-        });
-        for (CompletableFuture<SendResult<String, InvoiceIssuedEvent>> future : futures) {
-            future.whenComplete((ignored, ex) -> {
-                if (ex != null) {
-                    failFast.completeExceptionally(ex);
-                }
-            });
-        }
         try {
             failFast.get(ackTimeoutMs, TimeUnit.MILLISECONDS);
         } catch (InterruptedException ex) {
@@ -343,7 +421,7 @@ public class InvoiceEventPublisher {
             AtomicBoolean circuitRecorded,
             long epoch
     ) {
-        if (dispatched > 0) {
+        if (dispatched > 0 && ackMode == AckMode.ASYNC) {
             metrics.recordAccepted(dispatched);
         }
         int unsent = totalCount - dispatched;
@@ -370,13 +448,14 @@ public class InvoiceEventPublisher {
             if (asyncFailCount == 0 && circuitRecorded.compareAndSet(false, true)) {
                 circuitBreaker.recordSuccess(epoch);
             }
-            metrics.recordBatchPublished(okCount, System.nanoTime() - batchStartNanos);
+            if (ackMode == AckMode.ASYNC) {
+                metrics.recordBatchPublished(okCount, System.nanoTime() - batchStartNanos);
+            }
         }
         if (asyncFailCount > 0) {
             if (circuitRecorded.compareAndSet(false, true)) {
                 circuitBreaker.recordFailure(epoch);
             }
-            metrics.recordPublishFailed(asyncFailCount);
             log.error("Asynchronous Kafka batch publish failed for {} invoice(s)", asyncFailCount, sampleError);
         }
     }

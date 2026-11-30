@@ -99,3 +99,48 @@ groups:
         annotations:
           summary: "Latest leaderboard DR snapshot older than 15 minutes"
           description: "Snapshot capture cadence exceeded RPO target; verify SnapshotController cron."
+
+      - alert: GamificationIngestPublishLatencyHigh
+        expr: histogram_quantile(0.95, sum(rate(gamification_invoice_publish_latency_seconds_bucket[1m])) by (le)) > 0.050
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Kafka ingress publish latency P95 exceeds 50ms"
+          description: "Producer ack/batching latency degraded on REST invoice ingestion."
+
+      - alert: GamificationDedupeExpiredSpike
+        expr: rate(gamification_streams_dedupe_expired_total[5m]) > 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated expired-timestamp invoices quarantined to DLT"
+          description: "Invoices older than dedupe retention window were routed to DLT instead of mutating state."
+
+      - alert: GamificationBloomDegraded
+        expr: increase(gamification_streams_dedupe_bloom_saturated_total[5m]) > 0 or increase(gamification_streams_dedupe_bloom_warmup_truncated_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Streams dedupe Bloom filter degraded to RocksDB fallback"
+          description: "A Bloom bucket saturated or startup warmup truncated, increasing RocksDB point lookups."
+
+      - alert: GamificationSnapshotMissing
+        expr: max(gamification_snapshot_missing) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No leaderboard DR snapshot present"
+          description: "Admin pod reports zero persisted snapshots on disk; trigger POST /api/admin/snapshots."
+
+      - alert: GamificationBackpressureLagShedding
+        expr: increase(gamification_invoice_rejected_lag_total[1m]) > 0 or max(gamification_ingest_queue_age_ms) > 10000
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Ingress lag-aware backpressure shedding active"
+          description: "Downstream consumer lag or estimated queue age breached threshold; ingress is shedding with 503 Retry-After."

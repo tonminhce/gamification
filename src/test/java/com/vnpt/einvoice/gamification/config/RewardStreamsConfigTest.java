@@ -11,11 +11,17 @@ import com.vnpt.einvoice.gamification.snapshot.LeaderboardSnapshotService;
 import com.vnpt.einvoice.gamification.snapshot.SnapshotController;
 import org.apache.kafka.streams.KafkaStreams;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.health.contributor.Status;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -78,5 +84,25 @@ class RewardStreamsConfigTest {
                     assertFalse(ctx.containsBean("snapshotController"));
                     assertFalse(ctx.containsBean("leaderboardSnapshotService"));
                 });
+    }
+
+    @Test
+    void partitionGuardFailsClosedWhenTopicPartitionCountChangesWithExistingRocksDbState(@TempDir Path tempDir) throws Exception {
+        Path appStateDir = tempDir.resolve("einvoice-reward-streams");
+        Files.createDirectories(appStateDir.resolve("0_0"));
+        RewardStreamsConfig.verifyOrRecordPartitionManifest(appStateDir, "invoice-events", 12, false);
+
+        // Same partition count succeeds
+        RewardStreamsConfig.verifyOrRecordPartitionManifest(appStateDir, "invoice-events", 12, false);
+
+        // Rescaling 12 -> 64 with existing RocksDB state fails closed unless allowPartitionChange=true
+        IllegalStateException ex = assertThrows(
+                IllegalStateException.class,
+                () -> RewardStreamsConfig.verifyOrRecordPartitionManifest(appStateDir, "invoice-events", 64, false)
+        );
+        assertTrue(ex.getMessage().contains("from 12 to 64"));
+
+        // Explicit allowPartitionChange=true permits migration after drain/re-shard
+        RewardStreamsConfig.verifyOrRecordPartitionManifest(appStateDir, "invoice-events", 64, true);
     }
 }

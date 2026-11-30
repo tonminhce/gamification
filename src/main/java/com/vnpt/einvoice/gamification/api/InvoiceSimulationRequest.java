@@ -8,11 +8,11 @@ import jakarta.validation.constraints.Size;
 public record InvoiceSimulationRequest(
         @NotBlank
         @Size(max = EventValidation.MAX_ID_LENGTH)
-        @Pattern(regexp = "^[A-Za-z0-9._-]+$")
+        @Pattern(regexp = EventValidation.ID_REGEX)
         String invoiceId,
         @NotBlank
         @Size(max = EventValidation.MAX_ID_LENGTH)
-        @Pattern(regexp = "^[A-Za-z0-9._-]+$")
+        @Pattern(regexp = EventValidation.ID_REGEX)
         String companyId
 ) {
 }

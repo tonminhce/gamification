@@ -3,16 +3,21 @@ package com.vnpt.einvoice.gamification.exception;
 import com.vnpt.einvoice.gamification.api.InvoiceBatchAcceptedResponse;
 import com.vnpt.einvoice.gamification.invoice.InvoiceController;
 import com.vnpt.einvoice.gamification.invoice.InvoiceEventPublisher;
+import com.vnpt.einvoice.gamification.invoice.SimulationInvoiceController;
 import com.vnpt.einvoice.gamification.leaderboard.LeaderboardController;
 import com.vnpt.einvoice.gamification.leaderboard.LeaderboardService;
+import com.vnpt.einvoice.gamification.snapshot.LeaderboardSnapshotService;
+import com.vnpt.einvoice.gamification.snapshot.SnapshotController;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.data.redis.RedisSystemException;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -27,14 +32,18 @@ class ApiExceptionHandlerTest {
     private MockMvc mvc;
     private InvoiceEventPublisher publisher;
     private LeaderboardService leaderboardService;
+    private LeaderboardSnapshotService snapshotService;
 
     @BeforeEach
     void setUp() {
         publisher = mock(InvoiceEventPublisher.class);
         leaderboardService = mock(LeaderboardService.class);
+        snapshotService = mock(LeaderboardSnapshotService.class);
         mvc = MockMvcBuilders.standaloneSetup(
                         new InvoiceController(publisher),
-                        new LeaderboardController(leaderboardService)
+                        new SimulationInvoiceController(publisher),
+                        new LeaderboardController(leaderboardService),
+                        new SnapshotController(snapshotService, "", false)
                 )
                 .setControllerAdvice(new ApiExceptionHandler())
                 .build();
@@ -128,5 +137,43 @@ class ApiExceptionHandlerTest {
                 .andExpect(status().isServiceUnavailable())
                 .andExpect(jsonPath("$.status").value(503))
                 .andExpect(jsonPath("$.message").value("Redis is unavailable"));
+    }
+
+    @Test
+    void concurrentRebuildConflictExceptionReturns409() throws Exception {
+        when(snapshotService.rebuild(any(), anyBoolean()))
+                .thenThrow(new ConflictException("Concurrent rebuild already in progress"));
+
+        mvc.perform(post("/api/admin/snapshots/rebuild").param("cold", "true"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.status").value(409))
+                .andExpect(jsonPath("$.message").value("Concurrent rebuild already in progress"));
+    }
+
+    @Test
+    void luaRebuildInProgressDataAccessExceptionReturns409() throws Exception {
+        when(snapshotService.captureSnapshot())
+                .thenThrow(new RedisSystemException("Error in execution; nested exception is io.lettuce.core.RedisCommandExecutionException: rebuild in progress",
+                        new RuntimeException("rebuild in progress")));
+
+        mvc.perform(post("/api/admin/snapshots"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.status").value(409))
+                .andExpect(jsonPath("$.message").value("Leaderboard rebuild already in progress"));
+    }
+
+    @Test
+    void dataLossDetectedReturns422AndIncompleteReplayReturns503() throws Exception {
+        when(snapshotService.rebuild("snap-gap", false))
+                .thenThrow(new DataLossDetectedException("Kafka retention gap detected"));
+        mvc.perform(post("/api/admin/snapshots/rebuild").param("snapshotId", "snap-gap"))
+                .andExpect(status().is(422))
+                .andExpect(jsonPath("$.status").value(422));
+
+        when(snapshotService.rebuild("snap-inc", false))
+                .thenThrow(new IncompleteReplayException("Timed out waiting for suffix replay"));
+        mvc.perform(post("/api/admin/snapshots/rebuild").param("snapshotId", "snap-inc"))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.status").value(503));
     }
 }

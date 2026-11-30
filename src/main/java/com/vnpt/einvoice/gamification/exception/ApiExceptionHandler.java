@@ -72,7 +72,7 @@ public class ApiExceptionHandler {
     @ExceptionHandler(OverloadException.class)
     ResponseEntity<ApiErrorResponse> handleOverload(OverloadException ex) {
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
-                .header("Retry-After", "1")
+                .header("Retry-After", Integer.toString(ex.retryAfterSeconds()))
                 .body(new ApiErrorResponse(
                         Instant.now(),
                         HttpStatus.SERVICE_UNAVAILABLE.value(),
@@ -87,10 +87,43 @@ public class ApiExceptionHandler {
         return error(HttpStatus.SERVICE_UNAVAILABLE, ex.getMessage());
     }
 
+    @ExceptionHandler(DataLossDetectedException.class)
+    ResponseEntity<ApiErrorResponse> handleDataLossDetected(DataLossDetectedException ex) {
+        log.error("Disaster-recovery rebuild failed closed due to retention data gap", ex);
+        return error(HttpStatus.valueOf(422), ex.getMessage());
+    }
+
+    @ExceptionHandler(IncompleteReplayException.class)
+    ResponseEntity<ApiErrorResponse> handleIncompleteReplay(IncompleteReplayException ex) {
+        log.error("Disaster-recovery rebuild stopped incomplete before target offsets", ex);
+        return error(HttpStatus.SERVICE_UNAVAILABLE, ex.getMessage());
+    }
+
+    @ExceptionHandler(ConflictException.class)
+    ResponseEntity<ApiErrorResponse> handleConflict(ConflictException ex) {
+        return error(HttpStatus.CONFLICT, ex.getMessage());
+    }
+
     @ExceptionHandler(DataAccessException.class)
     ResponseEntity<ApiErrorResponse> handleRedisFailure(DataAccessException ex) {
+        if (containsRebuildConflict(ex)) {
+            log.warn("Redis operation blocked due to active leaderboard rebuild", ex);
+            return error(HttpStatus.CONFLICT, "Leaderboard rebuild already in progress");
+        }
         log.error("Redis data access failure returned 503", ex);
         return error(HttpStatus.SERVICE_UNAVAILABLE, "Redis is unavailable");
+    }
+
+    private static boolean containsRebuildConflict(Throwable throwable) {
+        Throwable cur = throwable;
+        while (cur != null) {
+            String msg = cur.getMessage();
+            if (msg != null && msg.contains("rebuild in progress")) {
+                return true;
+            }
+            cur = cur.getCause();
+        }
+        return false;
     }
 
     @ExceptionHandler(Exception.class)

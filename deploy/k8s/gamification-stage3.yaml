@@ -4,35 +4,49 @@ metadata:
   name: gamification-stage3-config
 data:
   SPRING_PROFILES_ACTIVE: "stage3"
+  KAFKA_BOOTSTRAP_SERVERS: "kafka-0.kafka-headless:9092,kafka-1.kafka-headless:9092,kafka-2.kafka-headless:9092"
+  KAFKA_SECURITY_PROTOCOL: "SASL_SSL"
+  REDIS_HOST: "redis-master"
+  REDIS_PORT: "6379"
   APP_KAFKA_PARTITIONS: "64"
   APP_KAFKA_DELTA_PARTITIONS: "64"
   APP_KAFKA_DLT_PARTITIONS: "4"
   APP_KAFKA_REPLICATION_FACTOR: "3"
   APP_KAFKA_MIN_INSYNC_REPLICAS: "2"
   APP_DEDUPE_MODE: "streams-rocksdb"
-  APP_INGEST_ACK_MODE: "async"
+  APP_INGEST_ACK_MODE: "broker-ack"
+  APP_INGEST_BACKPRESSURE_ENABLED: "true"
+  APP_INGRESS_SIMULATION_ENABLED: "false"
+  APP_SECURITY_ENABLED: "true"
+  APP_LEADERBOARD_SHARDS: "16"
+  APP_LEDGER_AUTHORITATIVE_ENABLED: "true"
+  APP_LEDGER_AUTHORITATIVE_DISCOUNT_ENABLED: "true"
+  APP_LEDGER_LIFETIME_DEDUPE_ENABLED: "true"
 ---
+# Provision APP_ADMIN_TOKEN, APP_SERVICE_TOKEN, and APP_SECURITY_HMAC_SECRET via Vault / ExternalSecrets
+# before deploying; SnapshotController and ApiSecurityFilter fail closed if empty or placeholder.
 apiVersion: v1
 kind: Secret
 metadata:
   name: gamification-admin-secret
+  annotations:
+    external-secrets.io/managed: "true"
 type: Opaque
-stringData:
-  APP_ADMIN_TOKEN: "replace-with-vault-managed-admin-token"
+data: {}
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: gamification-api
+  name: gamification-ingress
 spec:
   replicas: 4
   selector:
     matchLabels:
-      app: gamification-api
+      app: gamification-ingress
   template:
     metadata:
       labels:
-        app: gamification-api
+        app: gamification-ingress
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/path: "/actuator/prometheus"
@@ -40,7 +54,7 @@ spec:
     spec:
       terminationGracePeriodSeconds: 30
       containers:
-        - name: gamification-api
+        - name: gamification-ingress
           image: vnpt/einvoice-gamification:stage3
           ports:
             - containerPort: 8080
@@ -48,17 +62,21 @@ spec:
           envFrom:
             - configMapRef:
                 name: gamification-stage3-config
+            - secretRef:
+                name: gamification-admin-secret
           env:
             - name: APP_ROLES_INGRESS_ENABLED
               value: "true"
             - name: APP_ROLES_READ_API_ENABLED
-              value: "true"
+              value: "false"
             - name: APP_ROLES_STREAMS_ENABLED
               value: "false"
             - name: APP_ROLES_PROJECTOR_ENABLED
               value: "false"
             - name: APP_ROLES_ADMIN_ENABLED
               value: "false"
+            - name: MANAGEMENT_ENDPOINT_HEALTH_GROUP_READINESS_INCLUDE
+              value: "readinessState"
             - name: JAVA_TOOL_OPTIONS
               value: "-Xms2g -Xmx2g -XX:+UseG1GC -XX:MaxGCPauseMillis=10"
           resources:
@@ -84,10 +102,10 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: gamification-api
+  name: gamification-ingress
 spec:
   selector:
-    app: gamification-api
+    app: gamification-ingress
   ports:
     - name: http
       port: 80
@@ -96,12 +114,108 @@ spec:
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
-  name: gamification-api-hpa
+  name: gamification-ingress-hpa
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
     kind: Deployment
-    name: gamification-api
+    name: gamification-ingress
+  minReplicas: 4
+  maxReplicas: 32
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 65
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gamification-read
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app: gamification-read
+  template:
+    metadata:
+      labels:
+        app: gamification-read
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/actuator/prometheus"
+        prometheus.io/port: "8080"
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: gamification-read
+          image: vnpt/einvoice-gamification:stage3
+          ports:
+            - containerPort: 8080
+              name: http
+          envFrom:
+            - configMapRef:
+                name: gamification-stage3-config
+            - secretRef:
+                name: gamification-admin-secret
+          env:
+            - name: APP_ROLES_INGRESS_ENABLED
+              value: "false"
+            - name: APP_ROLES_READ_API_ENABLED
+              value: "true"
+            - name: APP_ROLES_STREAMS_ENABLED
+              value: "false"
+            - name: APP_ROLES_PROJECTOR_ENABLED
+              value: "false"
+            - name: APP_ROLES_ADMIN_ENABLED
+              value: "false"
+            - name: MANAGEMENT_ENDPOINT_HEALTH_GROUP_READINESS_INCLUDE
+              value: "readinessState,redis"
+            - name: JAVA_TOOL_OPTIONS
+              value: "-Xms2g -Xmx2g -XX:+UseG1GC -XX:MaxGCPauseMillis=10"
+          resources:
+            requests:
+              cpu: "2"
+              memory: "3Gi"
+            limits:
+              cpu: "4"
+              memory: "4Gi"
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8080
+            initialDelaySeconds: 20
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gamification-read
+spec:
+  selector:
+    app: gamification-read
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: gamification-read-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: gamification-read
   minReplicas: 4
   maxReplicas: 32
   metrics:
@@ -175,6 +289,8 @@ spec:
               value: "false"
             - name: APP_ROLES_ADMIN_ENABLED
               value: "false"
+            - name: MANAGEMENT_ENDPOINT_HEALTH_GROUP_READINESS_INCLUDE
+              value: "readinessState,kafkaStreams"
             - name: STREAMS_STATE_DIR
               value: "/var/lib/gamification/rocksdb"
             - name: JAVA_TOOL_OPTIONS
@@ -182,10 +298,10 @@ spec:
           resources:
             requests:
               cpu: "4"
-              memory: "8Gi"
+              memory: "10Gi"
             limits:
               cpu: "8"
-              memory: "12Gi"
+              memory: "16Gi"
           readinessProbe:
             httpGet:
               path: /actuator/health/readiness
@@ -259,8 +375,6 @@ spec:
           envFrom:
             - configMapRef:
                 name: gamification-stage3-config
-            - secretRef:
-                name: gamification-admin-secret
           env:
             - name: APP_ROLES_INGRESS_ENABLED
               value: "false"
@@ -271,7 +385,76 @@ spec:
             - name: APP_ROLES_PROJECTOR_ENABLED
               value: "true"
             - name: APP_ROLES_ADMIN_ENABLED
+              value: "false"
+            - name: MANAGEMENT_ENDPOINT_HEALTH_GROUP_READINESS_INCLUDE
+              value: "readinessState,redis"
+            - name: JAVA_TOOL_OPTIONS
+              value: "-Xms2g -Xmx2g -XX:+UseG1GC -XX:MaxGCPauseMillis=10"
+          resources:
+            requests:
+              cpu: "2"
+              memory: "3Gi"
+            limits:
+              cpu: "4"
+              memory: "4Gi"
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8080
+            initialDelaySeconds: 20
+            periodSeconds: 10
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gamification-admin
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: gamification-admin
+  template:
+    metadata:
+      labels:
+        app: gamification-admin
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/actuator/prometheus"
+        prometheus.io/port: "8080"
+    spec:
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: gamification-admin
+          image: vnpt/einvoice-gamification:stage3
+          ports:
+            - containerPort: 8080
+              name: http
+          envFrom:
+            - configMapRef:
+                name: gamification-stage3-config
+            - secretRef:
+                name: gamification-admin-secret
+          env:
+            - name: APP_ROLES_INGRESS_ENABLED
+              value: "false"
+            - name: APP_ROLES_READ_API_ENABLED
+              value: "false"
+            - name: APP_ROLES_STREAMS_ENABLED
+              value: "false"
+            - name: APP_ROLES_PROJECTOR_ENABLED
+              value: "false"
+            - name: APP_ROLES_ADMIN_ENABLED
               value: "true"
+            - name: MANAGEMENT_ENDPOINT_HEALTH_GROUP_READINESS_INCLUDE
+              value: "readinessState,redis"
             - name: SNAPSHOT_DIR
               value: "/var/lib/gamification/snapshots"
             - name: JAVA_TOOL_OPTIONS
@@ -310,7 +493,7 @@ metadata:
 spec:
   type: ClusterIP
   selector:
-    app: gamification-projector
+    app: gamification-admin
   ports:
     - name: http
       port: 8080

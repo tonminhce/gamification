@@ -11,6 +11,7 @@ import org.apache.kafka.streams.processor.api.ProcessorContext;
 import org.apache.kafka.streams.processor.api.Record;
 import org.apache.kafka.streams.processor.api.RecordMetadata;
 import org.apache.kafka.streams.state.KeyValueIterator;
+import org.apache.kafka.streams.state.KeyValueStore;
 import org.apache.kafka.streams.state.WindowStore;
 import org.apache.kafka.streams.state.WindowStoreIterator;
 import org.slf4j.Logger;
@@ -23,18 +24,21 @@ import java.util.Arrays;
 import java.util.Objects;
 
 /**
- * Partition-local exact invoice deduplicator backed by a bounded-retention RocksDB WindowStore
- * and a multi-bucket sliding primitive Bloom filter negative cache.
+ * Partition-local exact invoice deduplicator backed by either a bounded-retention RocksDB
+ * {@link WindowStore} (24h window mode) or a non-expiring RocksDB {@link KeyValueStore}
+ * (lifetime business idempotency mode), paired with a multi-bucket sliding primitive Bloom filter
+ * negative cache.
  *
- * <p>Rejects future-skewed timestamps before mutating watermarks or RocksDB state, skips RocksDB
- * lookups on Bloom misses, and guarantees zero false negatives even under bucket saturation or
- * bounded warmup truncation.
+ * <p>Uses {@link InvoiceIssuedEvent#dedupeKey()} so issuance ({@code invoiceId}) and cancellation
+ * ({@code CANCEL:invoiceId}) are each idempotent independently without false collision, and rejects
+ * future-skewed timestamps before mutating watermarks or RocksDB state.
  */
 public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, String, InvoiceIssuedEvent> {
 
     private static final Logger log = LoggerFactory.getLogger(DedupeProcessor.class);
 
     static final String STORE = "invoice-dedupe-store";
+    static final String LIFETIME_STORE = "invoice-lifetime-store";
     static final String CONFLICT_HEADER = "x-dlt-reason";
     static final byte[] CONFLICT_VALUE = "INVOICE_COMPANY_CONFLICT".getBytes(StandardCharsets.UTF_8);
     static final byte[] EXPIRED_VALUE = "EXPIRED_INVOICE_TIMESTAMP".getBytes(StandardCharsets.UTF_8);
@@ -50,9 +54,11 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
     private final int bloomWarmupMaxKeys;
     private final RewardMetrics metrics;
     private final DedupeLedger externalLedger;
+    private final boolean lifetimeDedupeEnabled;
 
     private ProcessorContext<String, InvoiceIssuedEvent> context;
     private WindowStore<String, String> store;
+    private KeyValueStore<String, String> lifetimeStore;
     private TimeBucketedBloomFilter seen;
     private long maxObservedTimestamp = Long.MIN_VALUE;
 
@@ -86,6 +92,28 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
             RewardMetrics metrics,
             DedupeLedger externalLedger
     ) {
+        this(
+                retentionMs,
+                bloomExpectedInsertions,
+                maxFutureSkewMs,
+                bloomBuckets,
+                bloomWarmupMaxKeys,
+                metrics,
+                externalLedger,
+                false
+        );
+    }
+
+    public DedupeProcessor(
+            long retentionMs,
+            int bloomExpectedInsertions,
+            long maxFutureSkewMs,
+            int bloomBuckets,
+            int bloomWarmupMaxKeys,
+            RewardMetrics metrics,
+            DedupeLedger externalLedger,
+            boolean lifetimeDedupeEnabled
+    ) {
         this.retentionMs = Math.max(1_000L, retentionMs);
         this.bloomExpectedInsertions = Math.max(1_024, bloomExpectedInsertions);
         this.maxFutureSkewMs = Math.max(0L, maxFutureSkewMs);
@@ -93,6 +121,7 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
         this.bloomWarmupMaxKeys = Math.max(0, bloomWarmupMaxKeys);
         this.metrics = Objects.requireNonNull(metrics);
         this.externalLedger = externalLedger;
+        this.lifetimeDedupeEnabled = lifetimeDedupeEnabled;
     }
 
     @Override
@@ -101,11 +130,19 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
         this.maxObservedTimestamp = Long.MIN_VALUE;
         if (externalLedger != null) {
             this.store = null;
+            this.lifetimeStore = null;
             this.seen = null;
             return;
         }
+        if (lifetimeDedupeEnabled) {
+            this.store = null;
+            this.lifetimeStore = context.getStateStore(LIFETIME_STORE);
+            this.seen = null;
+            return;
+        }
+        this.lifetimeStore = null;
         this.store = context.getStateStore(STORE);
-        this.seen = new TimeBucketedBloomFilter(bloomExpectedInsertions, retentionMs, bloomBuckets);
+        this.seen = new TimeBucketedBloomFilter(bloomExpectedInsertions, retentionMs, bloomBuckets, metrics);
 
         int warmed = 0;
         boolean truncated = false;
@@ -127,6 +164,7 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
         if (truncated) {
             long fallbackWatermark = Math.max(maxObservedTimestamp, currentSystemTimeMsSafe() + maxFutureSkewMs);
             seen.markWarmupTruncated(fallbackWatermark);
+            metrics.recordDedupeBloomWarmupTruncated();
             log.info("Bounded Bloom warmup stopped at {} keys; falling back to RocksDB until cutoff > {}",
                     warmed, fallbackWatermark);
         }
@@ -156,6 +194,13 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
         }
 
         long eventTs = Math.max(0L, rawTs);
+        String dedupeKey = event.dedupeKey();
+
+        if (lifetimeDedupeEnabled && lifetimeStore != null) {
+            processWithLifetimeStore(record, invoiceId, dedupeKey, event);
+            return;
+        }
+
         if (eventTs > maxObservedTimestamp) {
             maxObservedTimestamp = eventTs;
         }
@@ -174,20 +219,20 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
         }
 
         if (externalLedger != null) {
-            processWithExternalLedger(record, invoiceId, event, eventTs);
+            processWithExternalLedger(record, dedupeKey, event, eventTs);
             return;
         }
 
-        if (!seen.mightContain(invoiceId, cutoff)) {
+        if (!seen.mightContain(dedupeKey, cutoff)) {
             metrics.recordBloomNegativeSkip();
-            claimAndForward(record, invoiceId, event.companyId(), eventTs);
+            claimAndForward(record, dedupeKey, event.companyId(), eventTs);
             return;
         }
 
         metrics.recordBloomHit();
-        String existingCompany = findActiveClaim(invoiceId, cutoff, maxObservedTimestamp);
+        String existingCompany = findActiveClaim(dedupeKey, cutoff, maxObservedTimestamp);
         if (existingCompany == null) {
-            claimAndForward(record, invoiceId, event.companyId(), eventTs);
+            claimAndForward(record, dedupeKey, event.companyId(), eventTs);
             return;
         }
 
@@ -206,15 +251,49 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
         forwardToDlt(record, CONFLICT_VALUE);
     }
 
-    private void processWithExternalLedger(
+    private void processWithLifetimeStore(
             Record<String, InvoiceIssuedEvent> record,
             String invoiceId,
+            String dedupeKey,
+            InvoiceIssuedEvent event
+    ) {
+        String existingCompany = lifetimeStore.get(dedupeKey);
+        if (existingCompany == null) {
+            // Also verify original issuance ownership if a cancellation arrives before/after issuance.
+            if (event.isReversalOrAdjustment()) {
+                String issuedOwner = lifetimeStore.get(invoiceId);
+                if (issuedOwner != null && !issuedOwner.equals(event.companyId())) {
+                    metrics.recordDedupeConflict();
+                    forwardToDlt(record, CONFLICT_VALUE);
+                    return;
+                }
+            }
+            lifetimeStore.put(dedupeKey, event.companyId());
+            metrics.recordDedupeUnique();
+            context.forward(record, RewardTopology.REKEY_BY_COMPANY);
+            return;
+        }
+
+        if (existingCompany.equals(event.companyId())) {
+            metrics.recordDedupeDuplicate();
+            return;
+        }
+
+        metrics.recordDedupeConflict();
+        log.warn("Lifetime invoice conflict rejected: invoiceId={} existingCompany={} incomingCompany={}",
+                invoiceId, existingCompany, event.companyId());
+        forwardToDlt(record, CONFLICT_VALUE);
+    }
+
+    private void processWithExternalLedger(
+            Record<String, InvoiceIssuedEvent> record,
+            String dedupeKey,
             InvoiceIssuedEvent event,
             long eventTs
     ) {
         String sourceId = resolveSourceId(event);
         DedupeLedger.ClaimResult claim = externalLedger.claim(
-                invoiceId,
+                dedupeKey,
                 event.companyId(),
                 sourceId,
                 Instant.ofEpochMilli(eventTs),
@@ -224,21 +303,21 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
             case CLAIMED_NEW -> {
                 metrics.recordDedupeUnique();
                 context.forward(record, RewardTopology.REKEY_BY_COMPANY);
-                externalLedger.markEmitted(invoiceId, sourceId, Instant.now());
+                externalLedger.markEmitted(dedupeKey, sourceId, Instant.now());
             }
             case RECOVERABLE_CLAIMED_UNEMITTED -> {
                 metrics.recordDedupeLedgerRecovered();
                 context.forward(record, RewardTopology.REKEY_BY_COMPANY);
-                externalLedger.markEmitted(invoiceId, sourceId, Instant.now());
+                externalLedger.markEmitted(dedupeKey, sourceId, Instant.now());
             }
             case DUPLICATE_EMITTED -> metrics.recordDedupeDuplicate();
             case IN_FLIGHT_CLAIMED_BY_OTHER -> throw new IllegalStateException(
-                    "Invoice " + invoiceId + " is currently claimed in-flight by another processor");
+                    "Invoice " + dedupeKey + " is currently claimed in-flight by another processor");
             case CONFLICT -> {
                 metrics.recordDedupeConflict();
                 log.warn(
                         "Invoice conflict rejected by external ledger: invoiceId={} existingCompany={} incomingCompany={}",
-                        invoiceId,
+                        dedupeKey,
                         claim.existingCompanyId(),
                         event.companyId()
                 );
@@ -265,12 +344,12 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
 
     private void claimAndForward(
             Record<String, InvoiceIssuedEvent> record,
-            String invoiceId,
+            String dedupeKey,
             String companyId,
             long eventTs
     ) {
-        store.put(invoiceId, companyId, eventTs);
-        seen.add(invoiceId, eventTs);
+        store.put(dedupeKey, companyId, eventTs);
+        seen.add(dedupeKey, eventTs);
         metrics.recordDedupeUnique();
         context.forward(record, RewardTopology.REKEY_BY_COMPANY);
     }
@@ -285,8 +364,8 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
         );
     }
 
-    private String findActiveClaim(String invoiceId, long cutoff, long upperBound) {
-        try (WindowStoreIterator<String> iterator = store.fetch(invoiceId, cutoff, upperBound)) {
+    private String findActiveClaim(String dedupeKey, long cutoff, long upperBound) {
+        try (WindowStoreIterator<String> iterator = store.fetch(dedupeKey, cutoff, upperBound)) {
             if (iterator.hasNext()) {
                 return iterator.next().value;
             }
@@ -294,11 +373,6 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
         return null;
     }
 
-    /**
-     * Multi-bucket time-partitioned Bloom filter with 64-bit FNV-1a character hashing,
-     * bounded-warmup fallback watermark, and per-bucket saturation fallback. Guarantees zero
-     * false negatives over the full retention window while letting saturated buckets roll off smoothly.
-     */
     private static final class TimeBucketedBloomFilter {
 
         private static final long MAX_BITS_PER_BUCKET = 1L << 29;
@@ -308,10 +382,12 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
         private final int bitMask;
         private final int maxSafeInsertions;
         private final BloomBucket[] buckets;
+        private final RewardMetrics metrics;
         private long highestBucketId = Long.MIN_VALUE;
         private long warmupTruncatedWatermark = Long.MIN_VALUE;
 
-        TimeBucketedBloomFilter(int expectedInsertions, long retentionMs, int bucketCount) {
+        TimeBucketedBloomFilter(int expectedInsertions, long retentionMs, int bucketCount, RewardMetrics metrics) {
+            this.metrics = metrics;
             this.bucketCount = Math.max(2, bucketCount);
             this.bucketMs = Math.max(1L, (retentionMs + (this.bucketCount - 2L)) / (this.bucketCount - 1L));
             long expectedPerBucket = Math.max(
@@ -354,6 +430,9 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
             }
             if (bucket.insertions >= maxSafeInsertions) {
                 bucket.saturated = true;
+                metrics.recordDedupeBloomSaturated();
+                log.warn("Dedupe Bloom bucket {} reached maxSafeInsertions={}; falling back to RocksDB for bucket",
+                        targetBucketId, maxSafeInsertions);
                 return;
             }
 

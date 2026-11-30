@@ -52,8 +52,35 @@ class HighThroughputRocksDBConfigTest {
 
             assertEquals(32L * 1024L * 1024L, dedupeOpts.writeBufferSize());
             assertEquals(8L * 1024L * 1024L, windowOpts.writeBufferSize());
+            assertEquals(3, dedupeOpts.maxWriteBufferNumber());
+            assertEquals(2, windowOpts.maxWriteBufferNumber());
             assertEquals(4, dedupeOpts.maxBackgroundJobs());
             assertEquals(2, windowOpts.maxBackgroundJobs());
+        } finally {
+            dedupeSetter.close("invoice-dedupe-store", dedupeOpts);
+            windowSetter.close("company-window-store", windowOpts);
+            dedupeOpts.close();
+            windowOpts.close();
+        }
+    }
+
+    @Test
+    void configuresMaxWriteBufferNumberForDedupeStoreWhileCappingWindowStore() {
+        HighThroughputRocksDBConfig dedupeSetter = new HighThroughputRocksDBConfig();
+        HighThroughputRocksDBConfig windowSetter = new HighThroughputRocksDBConfig();
+        Options dedupeOpts = new Options();
+        Options windowOpts = new Options();
+        try {
+            Map<String, Object> configs = Map.of(
+                    HighThroughputRocksDBConfig.BLOCK_CACHE_MB_CONFIG, 32L,
+                    HighThroughputRocksDBConfig.WRITE_BUFFER_MB_CONFIG, 16L,
+                    HighThroughputRocksDBConfig.MAX_WRITE_BUFFER_NUMBER_CONFIG, 4
+            );
+            dedupeSetter.setConfig("invoice-dedupe-store", dedupeOpts, configs);
+            windowSetter.setConfig("company-window-store", windowOpts, configs);
+
+            assertEquals(4, dedupeOpts.maxWriteBufferNumber());
+            assertEquals(2, windowOpts.maxWriteBufferNumber());
         } finally {
             dedupeSetter.close("invoice-dedupe-store", dedupeOpts);
             windowSetter.close("company-window-store", windowOpts);

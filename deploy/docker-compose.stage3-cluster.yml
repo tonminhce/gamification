@@ -112,6 +112,8 @@ services:
     image: prom/prometheus:v3.2.1
     ports:
       - "${PROMETHEUS_PORT:-29090}:9090"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       kafka-1:
         condition: service_healthy

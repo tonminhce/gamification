@@ -1,0 +1,23 @@
+{
+  "name": "vnpt-einvoice-outbox-connector",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "database.hostname": "einvoice-postgres-primary",
+    "database.port": "5432",
+    "database.user": "cdc_reader",
+    "database.password": "${file:/etc/kafka-connect/secrets/db.properties:password}",
+    "database.dbname": "einvoice_core",
+    "topic.prefix": "einvoice",
+    "table.include.list": "public.invoice_outbox",
+    "transforms": "outbox",
+    "transforms.outbox.type": "io.debezium.transforms.outbox.EventRouter",
+    "transforms.outbox.table.field.event.id": "outbox_id",
+    "transforms.outbox.table.field.event.key": "invoice_id",
+    "transforms.outbox.table.field.event.type": "event_type",
+    "transforms.outbox.table.field.event.payload": "payload",
+    "transforms.outbox.route.by.field": "event_type",
+    "transforms.outbox.route.topic.replacement": "invoice-events",
+    "producer.acks": "all",
+    "producer.enable.idempotence": "true"
+  }
+}

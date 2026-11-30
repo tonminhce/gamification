@@ -16,6 +16,7 @@ import org.apache.kafka.streams.processor.api.MockProcessorContext;
 import org.apache.kafka.streams.processor.api.Record;
 import org.apache.kafka.streams.state.KeyValueStore;
 import org.apache.kafka.streams.state.Stores;
+import org.apache.kafka.streams.state.WindowBytesStoreSupplier;
 import org.apache.kafka.streams.state.WindowStore;
 import org.apache.kafka.streams.test.TestRecord;
 import org.junit.jupiter.api.Test;
@@ -504,6 +505,157 @@ class RewardTopologyTest {
                 () -> proc.process(new Record<>("INV-INFLIGHT", event("INV-INFLIGHT", "CO-1", BASE_TIME), BASE_TIME.toEpochMilli()))
         );
         assertEquals(0.0, registry.counter("gamification.streams.dedupe.duplicate").count());
+    }
+
+    @Test
+    void recordsBloomSaturationAndWarmupTruncationMetricsExactlyOncePerOccurrence() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        RewardMetrics metrics = new RewardMetrics(registry);
+        Properties properties = new Properties();
+        properties.put(StreamsConfig.APPLICATION_ID_CONFIG, "bloom-metrics-test");
+        properties.put(StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, "dummy:9092");
+        properties.put(StreamsConfig.STATE_DIR_CONFIG, stateDir.toString());
+
+        try (TopologyTestDriver driver = new TopologyTestDriver(
+                RewardTopology.build(
+                        "invoice-events",
+                        "company-reward-deltas",
+                        "invoice-events.DLT",
+                        10_000L,
+                        1_024,
+                        500L,
+                        100L,
+                        metrics
+                ),
+                properties,
+                BASE_TIME
+        )) {
+            TestInputTopic<String, InvoiceIssuedEvent> input = inputTopic(driver);
+            Instant t0 = BASE_TIME;
+            // maxSafeInsertions per bucket for expectedInsertions=1024, 12 buckets is 2048; insert 2,500 keys in same bucket
+            for (int i = 0; i < 2_500; i++) {
+                String id = "INV-BM-" + i;
+                input.pipeInput(id, event(id, "CO-BM", t0), t0);
+            }
+            // Saturation metric must increment ONCE for that bucket (not 450 times!)
+            assertEquals(1.0, registry.counter("gamification.streams.dedupe.bloom.saturated").count());
+        }
+
+        // Now verify warmup truncation counter via MockProcessorContext
+        long t0 = BASE_TIME.toEpochMilli();
+        SimpleMeterRegistry warmupRegistry = new SimpleMeterRegistry();
+        RewardMetrics warmupMetrics = new RewardMetrics(warmupRegistry);
+        Properties props = new Properties();
+        props.put(StreamsConfig.APPLICATION_ID_CONFIG, "warmup-metric-test");
+        props.put(StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, "dummy:9092");
+        props.put(StreamsConfig.STATE_DIR_CONFIG, stateDir.toString());
+
+        MockProcessorContext<String, InvoiceIssuedEvent> ctx1 =
+                new MockProcessorContext<>(props, new TaskId(0, 1), stateDir.toFile());
+        WindowStore<String, String> store1 = Stores.windowStoreBuilder(
+                        RewardTopology.dedupeStoreSupplier(86_400_000L, 0L),
+                        Serdes.String(),
+                        Serdes.String()
+                )
+                .withLoggingDisabled()
+                .build();
+        store1.init(ctx1.getStateStoreContext(), store1);
+        ctx1.addStateStore(store1);
+        ctx1.setCurrentSystemTimeMs(t0);
+        DedupeProcessor proc1 = new DedupeProcessor(86_400_000L, 10_000, warmupMetrics);
+        proc1.init(ctx1);
+        for (int i = 0; i < 4; i++) {
+            String inv = "INV-WM-" + i;
+            proc1.process(new Record<>(inv, event(inv, "CO-WM", BASE_TIME.plusMillis(i)), t0 + i));
+        }
+        proc1.close();
+        store1.close();
+
+        MockProcessorContext<String, InvoiceIssuedEvent> ctx2 =
+                new MockProcessorContext<>(props, new TaskId(0, 1), stateDir.toFile());
+        WindowStore<String, String> store2 = Stores.windowStoreBuilder(
+                        RewardTopology.dedupeStoreSupplier(86_400_000L, 0L),
+                        Serdes.String(),
+                        Serdes.String()
+                )
+                .withLoggingDisabled()
+                .build();
+        try {
+            store2.init(ctx2.getStateStoreContext(), store2);
+            ctx2.addStateStore(store2);
+            ctx2.setCurrentSystemTimeMs(t0 + 1_000L);
+
+            DedupeProcessor proc2 = new DedupeProcessor(
+                    86_400_000L, 10_000, 300_000L, 12, 2, warmupMetrics, null);
+            proc2.init(ctx2);
+
+            assertEquals(1.0, warmupRegistry.counter("gamification.streams.dedupe.bloom.warmup_truncated").count());
+        } finally {
+            store2.close();
+        }
+    }
+
+    @Test
+    void configuresSmallerDedupeWindowSegmentIntervalWithMinimumFloor() {
+        WindowBytesStoreSupplier auto24h = RewardTopology.dedupeStoreSupplier(86_400_000L, 0L);
+        assertEquals(14_400_000L, auto24h.segmentIntervalMs());
+
+        WindowBytesStoreSupplier explicit = RewardTopology.dedupeStoreSupplier(86_400_000L, 3_600_000L);
+        assertEquals(3_600_000L, explicit.segmentIntervalMs());
+
+        WindowBytesStoreSupplier minFloor = RewardTopology.dedupeStoreSupplier(5_000L, 0L);
+        assertEquals(60_000L, minFloor.segmentIntervalMs());
+    }
+
+    @Test
+    void windowAggregatorFastPathCacheInvalidatesProperlyAcrossOutOfOrderAndFlushedWindows() {
+        long t0 = 1_700_000_000_000L; // aligned on 500ms boundary
+        Properties props = new Properties();
+        props.put(StreamsConfig.APPLICATION_ID_CONFIG, "window-cache-test");
+        props.put(StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, "dummy:9092");
+        props.put(StreamsConfig.STATE_DIR_CONFIG, stateDir.toString());
+
+        MockProcessorContext<String, CompanyRewardDelta> ctx =
+                new MockProcessorContext<>(props, new TaskId(0, 0), stateDir.toFile());
+        KeyValueStore<byte[], byte[]> windowStore = Stores.keyValueStoreBuilder(
+                        Stores.persistentKeyValueStore(WindowAggregatorProcessor.STORE),
+                        Serdes.ByteArray(),
+                        Serdes.ByteArray()
+                )
+                .withLoggingDisabled()
+                .build();
+        try {
+            windowStore.init(ctx.getStateStoreContext(), windowStore);
+            ctx.addStateStore(windowStore);
+
+            WindowAggregatorProcessor aggregator = new WindowAggregatorProcessor(500L, 100L, RewardMetrics.noop());
+            aggregator.init(ctx);
+
+            // Consecutive events in W0 hit fast-path cache, jump out-of-order to W1, then return to W0
+            aggregator.process(new Record<>("CO-A", event("I-1", "CO-A", Instant.ofEpochMilli(t0)), t0));
+            aggregator.process(new Record<>("CO-A", event("I-2", "CO-A", Instant.ofEpochMilli(t0 + 100)), t0 + 100));
+            aggregator.process(new Record<>("CO-A", event("I-3", "CO-A", Instant.ofEpochMilli(t0 + 1_000)), t0 + 1_000));
+            aggregator.process(new Record<>("CO-A", event("I-4", "CO-A", Instant.ofEpochMilli(t0 + 200)), t0 + 200));
+
+            // Flush W0 (now = t0 + 500 => maxReadyStart = t0) while leaving W1 (t0 + 1000) active
+            ctx.scheduledPunctuators().getFirst().getPunctuator().punctuate(t0 + 500L);
+            assertEquals(1, ctx.forwarded().size());
+            CompanyRewardDelta w0FirstFlush = ctx.forwarded().getFirst().record().value();
+            assertEquals(30L, w0FirstFlush.deltaPoints());
+
+            // Late event for already-flushed W0 MUST NOT mutate a detached cached map — must re-register and flush!
+            aggregator.process(new Record<>("CO-A", event("I-5", "CO-A", Instant.ofEpochMilli(t0 + 300)), t0 + 300));
+            ctx.scheduledPunctuators().getFirst().getPunctuator().punctuate(t0 + 2_000L);
+
+            assertEquals(3, ctx.forwarded().size());
+            long totalPoints = ctx.forwarded().stream()
+                    .mapToLong(r -> r.record().value().deltaPoints())
+                    .sum();
+            assertEquals(50L, totalPoints);
+            assertNotEquals(w0FirstFlush.deltaId(), ctx.forwarded().get(1).record().value().deltaId());
+        } finally {
+            windowStore.close();
+        }
     }
 
     private TopologyTestDriver createDriver(long retentionMs, int bloomExpected) {

@@ -22,12 +22,13 @@ import java.util.Objects;
 import java.util.TreeMap;
 
 /**
- * Aggregates deduplicated invoice points per company over fixed event-time windows.
+ * Performs partition-local partial aggregation (unless preceded by an explicit repartition stage)
+ * of deduplicated invoice points and reversals per company over fixed event-time windows.
  *
- * <p>Maintains an in-memory window index synchronized with a caching-enabled RocksDB store so
- * {@code process()} avoids RocksDB reads and byte-key re-encoding, while {@code flush()} inspects
- * only expired windows in O(ready). Emits deterministic sequence-numbered delta IDs so EOS rollbacks
- * reproduce identical IDs while late arrivals receive distinct sequence numbers.
+ * <p>Final global per-company coalescing across input partitions happens downstream via the
+ * {@code companyId}-keyed {@code company-reward-deltas} topic and {@code apply_delta_batch.lua}.
+ * Maintains an in-memory window index synchronized with a caching-enabled RocksDB store so
+ * {@code process()} avoids RocksDB reads, while {@code flush()} inspects only expired windows in O(ready).
  */
 public class WindowAggregatorProcessor implements Processor<String, InvoiceIssuedEvent, String, CompanyRewardDelta> {
 
@@ -49,6 +50,8 @@ public class WindowAggregatorProcessor implements Processor<String, InvoiceIssue
     private int taskPartition;
     private long nextEmitSeq;
     private final NavigableMap<Long, Map<String, WindowAccum>> activeWindows = new TreeMap<>();
+    private long cachedWindowStart = Long.MIN_VALUE;
+    private Map<String, WindowAccum> cachedCompanyMap;
 
     public WindowAggregatorProcessor(long windowMs, long punctuationMs, RewardMetrics metrics) {
         this.windowMs = Math.max(10L, windowMs);
@@ -62,6 +65,8 @@ public class WindowAggregatorProcessor implements Processor<String, InvoiceIssue
         this.store = context.getStateStore(STORE);
         this.taskPartition = context.taskId().partition();
         this.activeWindows.clear();
+        this.cachedWindowStart = Long.MIN_VALUE;
+        this.cachedCompanyMap = null;
         this.nextEmitSeq = 0L;
 
         try (KeyValueIterator<byte[], byte[]> iterator = store.all()) {
@@ -95,14 +100,22 @@ public class WindowAggregatorProcessor implements Processor<String, InvoiceIssue
             return;
         }
         String companyId = record.key();
+        long pointsDelta = record.value().effectivePointsDelta();
         long windowStart = Math.floorDiv(record.timestamp(), windowMs) * windowMs;
-        Map<String, WindowAccum> companyMap = activeWindows.computeIfAbsent(windowStart, ignored -> new HashMap<>());
+        Map<String, WindowAccum> companyMap;
+        if (cachedCompanyMap != null && cachedWindowStart == windowStart) {
+            companyMap = cachedCompanyMap;
+        } else {
+            companyMap = activeWindows.computeIfAbsent(windowStart, ignored -> new HashMap<>());
+            cachedWindowStart = windowStart;
+            cachedCompanyMap = companyMap;
+        }
         WindowAccum accum = companyMap.get(companyId);
         if (accum == null) {
-            accum = new WindowAccum(POINTS_PER_INVOICE, encodeWindowKey(windowStart, companyId));
+            accum = new WindowAccum(pointsDelta, encodeWindowKey(windowStart, companyId));
             companyMap.put(companyId, accum);
         } else {
-            accum.points += POINTS_PER_INVOICE;
+            accum.points += pointsDelta;
         }
         store.put(accum.storeKey, encodeLong(accum.points));
     }
@@ -126,6 +139,10 @@ public class WindowAggregatorProcessor implements Processor<String, InvoiceIssue
             for (Map.Entry<String, WindowAccum> companyEntry : windowEntry.getValue().entrySet()) {
                 String companyId = companyEntry.getKey();
                 WindowAccum accum = companyEntry.getValue();
+                store.delete(accum.storeKey);
+                if (accum.points == 0L) {
+                    continue;
+                }
                 long seq = nextEmitSeq++;
                 String deltaId = taskPartition + ":" + windowStart + ":" + companyId + ":" + seq;
 
@@ -137,12 +154,15 @@ public class WindowAggregatorProcessor implements Processor<String, InvoiceIssue
                         endInstant,
                         CompanyRewardDelta.SCHEMA_VERSION
                 );
-                store.delete(accum.storeKey);
                 context.forward(new Record<>(companyId, delta, windowEnd));
                 metrics.recordWindowEmitted(accum.points);
                 emittedAny = true;
             }
             windowIterator.remove();
+            if (windowStart == cachedWindowStart) {
+                cachedWindowStart = Long.MIN_VALUE;
+                cachedCompanyMap = null;
+            }
         }
 
         if (emittedAny) {

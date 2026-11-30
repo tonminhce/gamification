@@ -8,11 +8,13 @@ import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -232,11 +234,32 @@ class LeaderboardApplyServiceIntegrationTest {
     }
 
     @Test
-    void rejectsNonPositiveDeltaPointsInLua() {
+    void rejectsNonPositiveDeltaPointsInJavaAndInLua() {
         Instant now = Instant.parse("2026-11-28T01:00:00Z");
         assertThrows(
-                DataAccessException.class,
+                IllegalArgumentException.class,
                 () -> service.applyDeltas(List.of(delta("D-ZERO", "COMP-Z", 0, now)), "p0")
+        );
+
+        long epochDay = now.getEpochSecond() / 86_400L;
+        DefaultRedisScript<Long> applyScript = new DefaultRedisScript<>();
+        applyScript.setLocation(new ClassPathResource("scripts/apply_delta_batch.lua"));
+        applyScript.setResultType(Long.class);
+        assertThrows(
+                DataAccessException.class,
+                () -> redisTemplate.execute(
+                        applyScript,
+                        service.scriptKeysForMarker("p0", List.of(epochDay)),
+                        Long.toString(TTL_SECONDS),
+                        "1",
+                        "-1",
+                        "",
+                        "-1",
+                        "D-ZERO",
+                        "COMP-Z",
+                        "0",
+                        "1"
+                )
         );
     }
 

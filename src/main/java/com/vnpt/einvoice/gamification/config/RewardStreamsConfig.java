@@ -3,6 +3,9 @@ package com.vnpt.einvoice.gamification.config;
 import com.vnpt.einvoice.gamification.ledger.DedupeLedger;
 import com.vnpt.einvoice.gamification.metrics.RewardMetrics;
 import com.vnpt.einvoice.gamification.streams.RewardTopology;
+import org.apache.kafka.clients.admin.AdminClient;
+import org.apache.kafka.clients.admin.AdminClientConfig;
+import org.apache.kafka.clients.admin.TopicDescription;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.common.config.TopicConfig;
@@ -21,19 +24,37 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.health.contributor.Health;
 import org.springframework.boot.health.contributor.HealthIndicator;
 import org.springframework.boot.kafka.autoconfigure.KafkaConnectionDetails;
+import org.springframework.boot.kafka.autoconfigure.KafkaProperties;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
+/**
+ * Kafka Streams configuration for {@code app.dedupe.mode=streams-rocksdb}.
+ *
+ * <p>Propagates Spring Kafka SSL/SASL properties into {@link KafkaStreams}, enforces a startup
+ * partition-change guard when local RocksDB state exists so accidental input-topic partition
+ * rescaling cannot silently break dedupe locality, and wires optional lifetime dedupe or
+ * company repartitioning modes.
+ */
 @Configuration
 @ConditionalOnProperty(name = "app.dedupe.mode", havingValue = "streams-rocksdb", matchIfMissing = true)
 public class RewardStreamsConfig {
 
     private static final Logger log = LoggerFactory.getLogger(RewardStreamsConfig.class);
+    private static final String PARTITION_MANIFEST_FILE = "partition-manifest.txt";
 
     @Bean
     @ConditionalOnProperty(name = "app.roles.streams-enabled", havingValue = "true", matchIfMissing = true)
@@ -42,6 +63,7 @@ public class RewardStreamsConfig {
             @Value("${app.kafka.delta-topic}") String deltaTopic,
             @Value("${app.kafka.dlt-topic}") String dltTopic,
             @Value("${app.dedupe.retention-ms:86400000}") long dedupeRetentionMs,
+            @Value("${app.dedupe.segment-interval-ms:0}") long dedupeSegmentIntervalMs,
             @Value("${app.dedupe.bloom-expected-insertions:4000000}") int bloomExpectedInsertions,
             @Value("${app.dedupe.max-future-skew-ms:300000}") long maxFutureSkewMs,
             @Value("${app.dedupe.bloom-buckets:12}") int bloomBuckets,
@@ -49,13 +71,16 @@ public class RewardStreamsConfig {
             @Value("${app.window.size-ms:500}") long windowSizeMs,
             @Value("${app.window.punctuation-ms:100}") long punctuationMs,
             RewardMetrics metrics,
-            @Autowired(required = false) DedupeLedger externalLedger
+            @Autowired(required = false) DedupeLedger externalLedger,
+            @Value("${app.ledger.lifetime-dedupe-enabled:false}") boolean lifetimeDedupeEnabled,
+            @Value("${app.streams.repartition-by-company:false}") boolean repartitionByCompany
     ) {
         return RewardTopology.build(
                 sourceTopic,
                 deltaTopic,
                 dltTopic,
                 dedupeRetentionMs,
+                dedupeSegmentIntervalMs,
                 bloomExpectedInsertions,
                 maxFutureSkewMs,
                 bloomBuckets,
@@ -63,7 +88,9 @@ public class RewardStreamsConfig {
                 windowSizeMs,
                 punctuationMs,
                 metrics,
-                externalLedger
+                externalLedger,
+                lifetimeDedupeEnabled,
+                repartitionByCompany
         );
     }
 
@@ -72,6 +99,7 @@ public class RewardStreamsConfig {
     KafkaStreams rewardStreams(
             Topology rewardTopology,
             KafkaConnectionDetails connectionDetails,
+            @Autowired(required = false) KafkaProperties kafkaProperties,
             RewardMetrics metrics,
             @Value("${app.streams.application-id}") String applicationId,
             @Value("${app.streams.threads}") int threads,
@@ -82,7 +110,8 @@ public class RewardStreamsConfig {
             @Value("${app.kafka.replication-factor:1}") int replicationFactor,
             @Value("${app.kafka.min-insync-replicas:1}") int minInsyncReplicas,
             @Value("${app.streams.rocksdb-block-cache-mb:256}") long blockCacheMb,
-            @Value("${app.streams.rocksdb-write-buffer-mb:16}") long writeBufferMb
+            @Value("${app.streams.rocksdb-write-buffer-mb:16}") long writeBufferMb,
+            @Value("${app.streams.rocksdb-max-write-buffer-number:${app.streams.max-write-buffer-number:0}}") int maxWriteBufferNumber
     ) {
         List<String> servers = connectionDetails.getStreams().getBootstrapServers();
         if (servers == null || servers.isEmpty()) {
@@ -91,6 +120,7 @@ public class RewardStreamsConfig {
         String bootstrapServers = String.join(",", servers);
 
         Properties properties = new Properties();
+        properties.putAll(KafkaSecurityConfigHelper.streamsProperties(connectionDetails, kafkaProperties));
         properties.put(StreamsConfig.APPLICATION_ID_CONFIG, applicationId);
         properties.put(StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
         properties.put(StreamsConfig.PROCESSING_GUARANTEE_CONFIG, StreamsConfig.EXACTLY_ONCE_V2);
@@ -114,6 +144,9 @@ public class RewardStreamsConfig {
         properties.put(StreamsConfig.ROCKSDB_CONFIG_SETTER_CLASS_CONFIG, HighThroughputRocksDBConfig.class);
         properties.put(HighThroughputRocksDBConfig.BLOCK_CACHE_MB_CONFIG, blockCacheMb);
         properties.put(HighThroughputRocksDBConfig.WRITE_BUFFER_MB_CONFIG, writeBufferMb);
+        if (maxWriteBufferNumber > 0) {
+            properties.put(HighThroughputRocksDBConfig.MAX_WRITE_BUFFER_NUMBER_CONFIG, maxWriteBufferNumber);
+        }
         properties.put(
                 StreamsConfig.DESERIALIZATION_EXCEPTION_HANDLER_CLASS_CONFIG,
                 LogAndContinueExceptionHandler.class
@@ -157,12 +190,28 @@ public class RewardStreamsConfig {
 
     @Bean
     @ConditionalOnProperty(name = "app.roles.streams-enabled", havingValue = "true", matchIfMissing = true)
-    SmartLifecycle rewardStreamsLifecycle(KafkaStreams rewardStreams) {
+    SmartLifecycle rewardStreamsLifecycle(
+            KafkaStreams rewardStreams,
+            @Autowired(required = false) KafkaConnectionDetails connectionDetails,
+            @Autowired(required = false) KafkaProperties kafkaProperties,
+            @Value("${app.kafka.topic:invoice-events}") String sourceTopic,
+            @Value("${app.kafka.partitions:12}") int configuredPartitions,
+            @Value("${app.streams.application-id:einvoice-reward-streams}") String applicationId,
+            @Value("${app.streams.state-dir:./data/einvoice-reward-streams}") String stateDir,
+            @Value("${app.streams.partition-guard-enabled:true}") boolean partitionGuardEnabled,
+            @Value("${app.streams.allow-partition-change:false}") boolean allowPartitionChange
+    ) {
         return new SmartLifecycle() {
             private volatile boolean running;
 
             @Override
             public void start() {
+                if (partitionGuardEnabled) {
+                    int actualPartitions = resolveTopicPartitions(
+                            connectionDetails, kafkaProperties, sourceTopic, configuredPartitions);
+                    verifyOrRecordPartitionManifest(
+                            Path.of(stateDir, applicationId), sourceTopic, actualPartitions, allowPartitionChange);
+                }
                 // Start after topic beans and KafkaAdmin refresh so fresh brokers never hit MissingSourceTopicException.
                 rewardStreams.start();
                 running = true;
@@ -179,6 +228,81 @@ public class RewardStreamsConfig {
                 return running && rewardStreams.state().isRunningOrRebalancing();
             }
         };
+    }
+
+    static void verifyOrRecordPartitionManifest(
+            Path appStateDir,
+            String topic,
+            int currentPartitions,
+            boolean allowPartitionChange
+    ) {
+        if (currentPartitions <= 0) {
+            return;
+        }
+        Path manifest = appStateDir.resolve(PARTITION_MANIFEST_FILE);
+        try {
+            if (Files.exists(manifest)) {
+                String content = Files.readString(manifest, StandardCharsets.UTF_8).trim();
+                int recorded = Integer.parseInt(content);
+                if (recorded != currentPartitions && hasExistingTaskDirectories(appStateDir)) {
+                    if (!allowPartitionChange) {
+                        throw new IllegalStateException(
+                                "Partition count changed for topic " + topic + " from " + recorded
+                                        + " to " + currentPartitions + " while local RocksDB dedupe state exists at "
+                                        + appStateDir + ". Increasing partitions breaks invoiceId dedupe locality; "
+                                        + "drain and migrate to app.dedupe.mode=external-ledger or set "
+                                        + "app.streams.allow-partition-change=true after state migration.");
+                    }
+                    log.warn("Partition count changed from {} to {} with allow-partition-change=true",
+                            recorded, currentPartitions);
+                }
+            }
+            Files.createDirectories(appStateDir);
+            Files.writeString(manifest, Integer.toString(currentPartitions), StandardCharsets.UTF_8);
+        } catch (IOException ex) {
+            log.warn("Could not persist partition manifest under {}: {}", appStateDir, ex.getMessage());
+        }
+    }
+
+    private static boolean hasExistingTaskDirectories(Path appStateDir) throws IOException {
+        if (!Files.isDirectory(appStateDir)) {
+            return false;
+        }
+        try (Stream<Path> entries = Files.list(appStateDir)) {
+            return entries.anyMatch(p -> Files.isDirectory(p) && p.getFileName().toString().contains("_"));
+        }
+    }
+
+    private static int resolveTopicPartitions(
+            KafkaConnectionDetails connectionDetails,
+            KafkaProperties kafkaProperties,
+            String topic,
+            int fallbackPartitions
+    ) {
+        if (connectionDetails == null) {
+            return fallbackPartitions;
+        }
+        List<String> servers = connectionDetails.getStreams().getBootstrapServers();
+        if (servers == null || servers.isEmpty()) {
+            servers = connectionDetails.getBootstrapServers();
+        }
+        if (servers == null || servers.isEmpty()) {
+            return fallbackPartitions;
+        }
+        Map<String, Object> adminProps = new HashMap<>(
+                KafkaSecurityConfigHelper.adminProperties(connectionDetails, kafkaProperties));
+        adminProps.put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, String.join(",", servers));
+        adminProps.put(AdminClientConfig.REQUEST_TIMEOUT_MS_CONFIG, 3000);
+        adminProps.put(AdminClientConfig.DEFAULT_API_TIMEOUT_MS_CONFIG, 3000);
+        try (AdminClient admin = AdminClient.create(adminProps)) {
+            Map<String, TopicDescription> described =
+                    admin.describeTopics(List.of(topic)).allTopicNames().get(3, TimeUnit.SECONDS);
+            TopicDescription desc = described.get(topic);
+            return desc != null ? desc.partitions().size() : fallbackPartitions;
+        } catch (Exception ex) {
+            log.debug("Could not inspect topic partitions at startup for {}: {}", topic, ex.getMessage());
+            return fallbackPartitions;
+        }
     }
 
     @Bean

@@ -252,7 +252,17 @@ class Stage3ChaosAndRebuildIntegrationTest {
             }
         }
 
-        // 9. Simulate full cold rebuild directly from Kafka topic retention (no snapshot used; excludes SNAP-CONC direct Redis write)
+        // 8b. Held rebuild-lock returns 409 Conflict for both snapshot capture and concurrent rebuild
+        redisTemplate.opsForValue().set(keyspace.rebuildLockKey(), "other-pod-lock");
+        try {
+            assertEquals(409, postEmpty("/api/admin/snapshots", ADMIN_TOKEN).statusCode());
+            assertEquals(409, postEmpty("/api/admin/snapshots/rebuild?cold=true", ADMIN_TOKEN).statusCode());
+        } finally {
+            redisTemplate.delete(keyspace.rebuildLockKey());
+        }
+
+        // 9. Inject malformed JSON poison pill onto company-reward-deltas and verify cold rebuild skips it cleanly
+        producePoisonPillDelta();
         redisTemplate.getConnectionFactory().getConnection().serverCommands().flushDb();
         HttpResponse<String> coldResp = postEmpty("/api/admin/snapshots/rebuild?cold=true", ADMIN_TOKEN);
         assertEquals(200, coldResp.statusCode());
@@ -271,6 +281,21 @@ class Stage3ChaosAndRebuildIntegrationTest {
             postColdSum += entry.path("points").asLong();
         }
         assertEquals(130L, postColdSum);
+
+        // 10. Shadow rebuild over a LIVE non-empty leaderboard preserves live read availability (never wipes to 0)
+        //     and test invoice cancellation reversal (-10 pts)
+        assertEquals(30L, getJson("/api/companies/SNAP-CO-1/points").path("points").asLong());
+        HttpResponse<String> liveShadowRebuildResp = postEmpty(
+                "/api/admin/snapshots/rebuild?snapshotId=" + snapshot.snapshotId(), ADMIN_TOKEN);
+        assertEquals(200, liveShadowRebuildResp.statusCode());
+        assertEquals(30L, getJson("/api/companies/SNAP-CO-1/points").path("points").asLong());
+
+        assertEquals(202, postJson("/api/invoices/cancel", Map.of(
+                "invoiceId", "S3-B1-1",
+                "companyId", "SNAP-CO-1",
+                "reason", "E2E reversal test"
+        )).statusCode());
+        waitForPoints("SNAP-CO-1", 20L);
     }
 
     private void produceAbortedAndCommittedDeltas() throws Exception {
@@ -296,6 +321,15 @@ class Stage3ChaosAndRebuildIntegrationTest {
                     "chaos-committed-1", "COMMIT-AFTER-ABORT", 50L, Instant.now(), Instant.now(), 1);
             producer.send(new ProducerRecord<>("company-reward-deltas", "COMMIT-AFTER-ABORT", mapper.writeValueAsString(committed)));
             producer.commitTransaction();
+        }
+    }
+
+    private void producePoisonPillDelta() throws Exception {
+        Properties props = new Properties();
+        props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, kafka.getBootstrapServers());
+        try (KafkaProducer<String, String> producer = new KafkaProducer<>(
+                props, new StringSerializer(), new StringSerializer())) {
+            producer.send(new ProducerRecord<>("company-reward-deltas", "POISON-CO", "{not-valid-delta-json")).get();
         }
     }
 

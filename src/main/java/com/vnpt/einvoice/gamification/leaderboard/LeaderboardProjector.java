@@ -3,6 +3,7 @@ package com.vnpt.einvoice.gamification.leaderboard;
 import com.vnpt.einvoice.gamification.event.CompanyRewardDelta;
 import com.vnpt.einvoice.gamification.event.EventValidation;
 import com.vnpt.einvoice.gamification.exception.EventPublishException;
+import com.vnpt.einvoice.gamification.ledger.AuthoritativeRewardLedger;
 import com.vnpt.einvoice.gamification.metrics.RewardMetrics;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.producer.ProducerRecord;
@@ -42,9 +43,19 @@ public class LeaderboardProjector {
     private final KafkaTemplate<String, CompanyRewardDelta> deltaDltKafkaTemplate;
     private final String deltaDltTopic;
     private final RewardMetrics metrics;
+    private final AuthoritativeRewardLedger authoritativeLedger;
 
     public LeaderboardProjector(LeaderboardApplyService applyService) {
         this(applyService, null, "company-reward-deltas.DLT", RewardMetrics.noop());
+    }
+
+    public LeaderboardProjector(
+            LeaderboardApplyService applyService,
+            KafkaTemplate<String, CompanyRewardDelta> deltaDltKafkaTemplate,
+            String deltaDltTopic,
+            RewardMetrics metrics
+    ) {
+        this(applyService, deltaDltKafkaTemplate, deltaDltTopic, metrics, AuthoritativeRewardLedger.noop());
     }
 
     @Autowired
@@ -52,12 +63,14 @@ public class LeaderboardProjector {
             LeaderboardApplyService applyService,
             @Autowired(required = false) KafkaTemplate<String, CompanyRewardDelta> deltaDltKafkaTemplate,
             @Value("${app.kafka.delta-dlt-topic:company-reward-deltas.DLT}") String deltaDltTopic,
-            RewardMetrics metrics
+            RewardMetrics metrics,
+            @Autowired(required = false) AuthoritativeRewardLedger authoritativeLedger
     ) {
         this.applyService = applyService;
         this.deltaDltKafkaTemplate = deltaDltKafkaTemplate;
         this.deltaDltTopic = deltaDltTopic;
         this.metrics = metrics != null ? metrics : RewardMetrics.noop();
+        this.authoritativeLedger = authoritativeLedger != null ? authoritativeLedger : AuthoritativeRewardLedger.noop();
     }
 
     @KafkaListener(id = "leaderboardProjector", idIsGroup = false, topics = "${app.kafka.delta-topic}", batch = "true")
@@ -108,6 +121,7 @@ public class LeaderboardProjector {
         if (singlePartition) {
             String markerId = firstValid.topic() + ":" + firstValid.partition();
             if (allValid) {
+                settleInAuthoritativeLedger(records);
                 applyService.applyPartitionBatch(records, markerId);
                 return;
             }
@@ -117,6 +131,7 @@ public class LeaderboardProjector {
                     filtered.add(record);
                 }
             }
+            settleInAuthoritativeLedger(filtered);
             applyService.applyPartitionBatch(filtered, markerId);
             return;
         }
@@ -134,7 +149,19 @@ public class LeaderboardProjector {
         }
         for (Map.Entry<TopicPartition, List<ConsumerRecord<String, CompanyRewardDelta>>> entry : byPartition.entrySet()) {
             TopicPartition tp = entry.getKey();
+            settleInAuthoritativeLedger(entry.getValue());
             applyService.applyPartitionBatch(entry.getValue(), tp.topic() + ":" + tp.partition());
+        }
+    }
+
+    private void settleInAuthoritativeLedger(List<ConsumerRecord<String, CompanyRewardDelta>> records) {
+        if (!authoritativeLedger.isEnabled()) {
+            return;
+        }
+        for (ConsumerRecord<String, CompanyRewardDelta> record : records) {
+            if (record.value() != null) {
+                authoritativeLedger.settleDelta(record.value());
+            }
         }
     }
 

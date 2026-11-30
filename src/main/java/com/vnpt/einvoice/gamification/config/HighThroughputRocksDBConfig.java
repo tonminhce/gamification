@@ -20,9 +20,12 @@ public class HighThroughputRocksDBConfig implements RocksDBConfigSetter {
 
     public static final String BLOCK_CACHE_MB_CONFIG = "app.rocksdb.block-cache-mb";
     public static final String WRITE_BUFFER_MB_CONFIG = "app.rocksdb.write-buffer-mb";
+    public static final String MAX_WRITE_BUFFER_NUMBER_CONFIG = "app.rocksdb.max-write-buffer-number";
 
     private static final long DEFAULT_BLOCK_CACHE_BYTES = 256L * 1024L * 1024L;
     private static final long DEFAULT_WRITE_BUFFER_BYTES = 16L * 1024L * 1024L;
+    private static final int DEFAULT_DEDUPE_MAX_WRITE_BUFFERS = 3;
+    private static final int DEFAULT_WINDOW_MAX_WRITE_BUFFERS = 2;
 
     private static final Object CACHE_LOCK = new Object();
     private static Cache sharedBlockCache;
@@ -56,11 +59,19 @@ public class HighThroughputRocksDBConfig implements RocksDBConfigSetter {
         long effectiveWriteBufferBytes = isWindowStore
                 ? Math.min(writeBufferBytes, 8L * 1024L * 1024L)
                 : writeBufferBytes;
+        int configuredMaxWriteBuffers = parsePositiveInt(
+                configs,
+                MAX_WRITE_BUFFER_NUMBER_CONFIG,
+                isWindowStore ? DEFAULT_WINDOW_MAX_WRITE_BUFFERS : DEFAULT_DEDUPE_MAX_WRITE_BUFFERS
+        );
+        int effectiveMaxWriteBuffers = isWindowStore
+                ? Math.min(configuredMaxWriteBuffers, DEFAULT_WINDOW_MAX_WRITE_BUFFERS)
+                : configuredMaxWriteBuffers;
         int maxBackgroundJobs = isWindowStore ? 2 : 4;
 
         options.setTableFormatConfig(tableConfig);
         options.setWriteBufferSize(effectiveWriteBufferBytes);
-        options.setMaxWriteBufferNumber(3);
+        options.setMaxWriteBufferNumber(effectiveMaxWriteBuffers);
         options.setMinWriteBufferNumberToMerge(1);
         options.setCompressionType(CompressionType.LZ4_COMPRESSION);
         options.setCompactionStyle(CompactionStyle.LEVEL);
@@ -125,5 +136,25 @@ public class HighThroughputRocksDBConfig implements RocksDBConfigSetter {
             }
         }
         return defaultBytes;
+    }
+
+    private static int parsePositiveInt(Map<String, Object> configs, String key, int defaultValue) {
+        if (configs == null) {
+            return defaultValue;
+        }
+        Object raw = configs.get(key);
+        if (raw instanceof Number number) {
+            int val = number.intValue();
+            return val > 0 ? Math.max(2, val) : defaultValue;
+        }
+        if (raw instanceof String text && !text.isBlank()) {
+            try {
+                int val = Integer.parseInt(text.trim());
+                return val > 0 ? Math.max(2, val) : defaultValue;
+            } catch (NumberFormatException ignored) {
+                return defaultValue;
+            }
+        }
+        return defaultValue;
     }
 }

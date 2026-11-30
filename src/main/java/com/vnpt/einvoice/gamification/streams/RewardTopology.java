@@ -13,8 +13,11 @@ import org.apache.kafka.streams.kstream.Consumed;
 import org.apache.kafka.streams.kstream.KStream;
 import org.apache.kafka.streams.kstream.Named;
 import org.apache.kafka.streams.kstream.Produced;
+import org.apache.kafka.streams.kstream.Repartitioned;
 import org.apache.kafka.streams.state.StoreBuilder;
 import org.apache.kafka.streams.state.Stores;
+import org.apache.kafka.streams.state.WindowBytesStoreSupplier;
+import org.apache.kafka.streams.state.internals.RocksDbWindowBytesStoreSupplier;
 import org.springframework.kafka.support.serializer.JacksonJsonSerde;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -28,6 +31,7 @@ public final class RewardTopology {
     static final String CONFLICT_DLT_SINK = "conflict-dlt-sink";
     static final long DEFAULT_RETENTION_MS = Duration.ofHours(24).toMillis();
     static final int DEFAULT_BLOOM_EXPECTED = 4_000_000;
+    static final long MIN_SEGMENT_INTERVAL_MS = 60_000L;
 
     private RewardTopology() {
     }
@@ -109,6 +113,74 @@ public final class RewardTopology {
             RewardMetrics metrics,
             DedupeLedger externalLedger
     ) {
+        return build(
+                sourceTopic,
+                deltaTopic,
+                dltTopic,
+                dedupeRetentionMs,
+                0L,
+                bloomExpectedInsertions,
+                maxFutureSkewMs,
+                bloomBuckets,
+                bloomWarmupMaxKeys,
+                windowSizeMs,
+                punctuationMs,
+                metrics,
+                externalLedger
+        );
+    }
+
+    public static Topology build(
+            String sourceTopic,
+            String deltaTopic,
+            String dltTopic,
+            long dedupeRetentionMs,
+            long dedupeSegmentIntervalMs,
+            int bloomExpectedInsertions,
+            long maxFutureSkewMs,
+            int bloomBuckets,
+            int bloomWarmupMaxKeys,
+            long windowSizeMs,
+            long punctuationMs,
+            RewardMetrics metrics,
+            DedupeLedger externalLedger
+    ) {
+        return build(
+                sourceTopic,
+                deltaTopic,
+                dltTopic,
+                dedupeRetentionMs,
+                dedupeSegmentIntervalMs,
+                bloomExpectedInsertions,
+                maxFutureSkewMs,
+                bloomBuckets,
+                bloomWarmupMaxKeys,
+                windowSizeMs,
+                punctuationMs,
+                metrics,
+                externalLedger,
+                false,
+                false
+        );
+    }
+
+    public static Topology build(
+            String sourceTopic,
+            String deltaTopic,
+            String dltTopic,
+            long dedupeRetentionMs,
+            long dedupeSegmentIntervalMs,
+            int bloomExpectedInsertions,
+            long maxFutureSkewMs,
+            int bloomBuckets,
+            int bloomWarmupMaxKeys,
+            long windowSizeMs,
+            long punctuationMs,
+            RewardMetrics metrics,
+            DedupeLedger externalLedger,
+            boolean lifetimeDedupeEnabled,
+            boolean repartitionByCompany
+    ) {
         RewardMetrics effectiveMetrics = metrics != null ? metrics : RewardMetrics.noop();
         JsonMapper mapper = JsonMapper.builder().build();
         JacksonJsonSerde<InvoiceIssuedEvent> invoiceSerde =
@@ -117,7 +189,6 @@ public final class RewardTopology {
                 new JacksonJsonSerde<>(CompanyRewardDelta.class, mapper).noTypeInfo();
 
         long effectiveRetentionMs = Math.max(1_000L, dedupeRetentionMs);
-        Duration retention = Duration.ofMillis(effectiveRetentionMs);
         StoreBuilder<?> windowStore = Stores.keyValueStoreBuilder(
                 Stores.persistentKeyValueStore(WindowAggregatorProcessor.STORE),
                 Serdes.ByteArray(),
@@ -125,21 +196,27 @@ public final class RewardTopology {
         ).withCachingEnabled();
 
         StreamsBuilder builder = new StreamsBuilder();
-        if (externalLedger == null) {
+        String[] dedupeStoreNames;
+        if (externalLedger != null) {
+            dedupeStoreNames = new String[0];
+        } else if (lifetimeDedupeEnabled) {
+            StoreBuilder<?> lifetimeStore = Stores.keyValueStoreBuilder(
+                    Stores.persistentKeyValueStore(DedupeProcessor.LIFETIME_STORE),
+                    Serdes.String(),
+                    Serdes.String()
+            );
+            builder.addStateStore(lifetimeStore);
+            dedupeStoreNames = new String[]{DedupeProcessor.LIFETIME_STORE};
+        } else {
             StoreBuilder<?> dedupeStore = Stores.windowStoreBuilder(
-                    Stores.persistentWindowStore(
-                            DedupeProcessor.STORE,
-                            retention,
-                            retention,
-                            false
-                    ),
+                    dedupeStoreSupplier(effectiveRetentionMs, dedupeSegmentIntervalMs),
                     Serdes.String(),
                     Serdes.String()
             );
             builder.addStateStore(dedupeStore);
+            dedupeStoreNames = new String[]{DedupeProcessor.STORE};
         }
         builder.addStateStore(windowStore);
-        String[] dedupeStoreNames = externalLedger == null ? new String[]{DedupeProcessor.STORE} : new String[0];
 
         KStream<String, InvoiceIssuedEvent> source = builder
                 .stream(sourceTopic, Consumed.with(Serdes.String(), invoiceSerde));
@@ -152,32 +229,42 @@ public final class RewardTopology {
                                 .to(dltTopic, Produced.with(Serdes.String(), invoiceSerde)))
                 )
                 .defaultBranch(
-                        Branched.withConsumer(validEvents -> validEvents
-                                .process(
-                                        () -> new DedupeProcessor(
-                                                effectiveRetentionMs,
-                                                bloomExpectedInsertions,
-                                                maxFutureSkewMs,
-                                                bloomBuckets,
-                                                bloomWarmupMaxKeys,
-                                                effectiveMetrics,
-                                                externalLedger
-                                        ),
-                                        Named.as(DEDUPE_PROCESSOR),
-                                        dedupeStoreNames
-                                )
-                                .selectKey((invoiceId, event) -> event.companyId(), Named.as(REKEY_BY_COMPANY))
-                                .process(
-                                        () -> new WindowAggregatorProcessor(
-                                                windowSizeMs,
-                                                punctuationMs,
-                                                effectiveMetrics
-                                        ),
-                                        Named.as(AGGREGATOR_PROCESSOR),
-                                        WindowAggregatorProcessor.STORE
-                                )
-                                .to(deltaTopic, Produced.with(Serdes.String(), deltaSerde))
-                        )
+                        Branched.withConsumer(validEvents -> {
+                            KStream<String, InvoiceIssuedEvent> rekeyed = validEvents
+                                    .process(
+                                            () -> new DedupeProcessor(
+                                                    effectiveRetentionMs,
+                                                    bloomExpectedInsertions,
+                                                    maxFutureSkewMs,
+                                                    bloomBuckets,
+                                                    bloomWarmupMaxKeys,
+                                                    effectiveMetrics,
+                                                    externalLedger,
+                                                    lifetimeDedupeEnabled
+                                            ),
+                                            Named.as(DEDUPE_PROCESSOR),
+                                            dedupeStoreNames
+                                    )
+                                    .selectKey((invoiceId, event) -> event.companyId(), Named.as(REKEY_BY_COMPANY));
+
+                            KStream<String, InvoiceIssuedEvent> beforeAggregator = repartitionByCompany
+                                    ? rekeyed.repartition(Repartitioned.<String, InvoiceIssuedEvent>as("company-window-repartition")
+                                            .withKeySerde(Serdes.String())
+                                            .withValueSerde(invoiceSerde))
+                                    : rekeyed;
+
+                            beforeAggregator
+                                    .process(
+                                            () -> new WindowAggregatorProcessor(
+                                                    windowSizeMs,
+                                                    punctuationMs,
+                                                    effectiveMetrics
+                                            ),
+                                            Named.as(AGGREGATOR_PROCESSOR),
+                                            WindowAggregatorProcessor.STORE
+                                    )
+                                    .to(deltaTopic, Produced.with(Serdes.String(), deltaSerde));
+                        })
                 );
 
         Topology topology = builder.build();
@@ -189,5 +276,20 @@ public final class RewardTopology {
                 DEDUPE_PROCESSOR
         );
         return topology;
+    }
+
+    static WindowBytesStoreSupplier dedupeStoreSupplier(long dedupeRetentionMs, long dedupeSegmentIntervalMs) {
+        long effectiveRetentionMs = Math.max(1_000L, dedupeRetentionMs);
+        long effectiveSegmentIntervalMs = dedupeSegmentIntervalMs > 0L
+                ? Math.max(MIN_SEGMENT_INTERVAL_MS, dedupeSegmentIntervalMs)
+                : Math.max(MIN_SEGMENT_INTERVAL_MS, effectiveRetentionMs / 6L);
+        return new RocksDbWindowBytesStoreSupplier(
+                DedupeProcessor.STORE,
+                effectiveRetentionMs,
+                effectiveSegmentIntervalMs,
+                effectiveRetentionMs,
+                false,
+                RocksDbWindowBytesStoreSupplier.WindowStoreTypes.DEFAULT_WINDOW_STORE
+        );
     }
 }

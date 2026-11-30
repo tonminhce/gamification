@@ -35,6 +35,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -151,12 +152,88 @@ class ExternalLedgerProcessorIntegrationTest {
         waitForPoints("EXT-CO-CHAOS", 20L);
         waitForLedgerState("EXT-CHAOS-1", "EMITTED");
         assertEquals("EMITTED", redisTemplate.opsForHash().get("einv:dedupe-ledger:{EXT-CHAOS-2}", "state"));
+        assertTrue(redisTemplate.opsForHash().get("einv:dedupe-ledger:{EXT-OK-1}", "deltaId") != null);
 
-        // 5. Replay duplicate + conflict -> duplicate ignored, conflict routed to invoice-events.DLT
+        // 5. Intra-batch duplicate + conflict -> intra-batch duplicate deduplicated, conflict routed to DLT
+        assertEquals(202, postJson("/api/invoices/batch", Map.of("invoices", List.of(
+                Map.of("invoiceId", "EXT-INTRA-1", "companyId", "EXT-CO-INTRA"),
+                Map.of("invoiceId", "EXT-INTRA-1", "companyId", "EXT-CO-INTRA"),
+                Map.of("invoiceId", "EXT-INTRA-1", "companyId", "EXT-INTRA-HIJACK")
+        ))).statusCode());
+        waitForPoints("EXT-CO-INTRA", 10L);
+        assertEquals(0L, getJson("/api/companies/EXT-INTRA-HIJACK/points").path("points").asLong());
+
+        // 6. 2-phase deltaId crash recovery: pre-seed CLAIMED record with bound deltaId already applied by projector,
+        //    then re-deliver same invoice -> must recover using storedDeltaId without double-awarding
+        long todayEpochDay = Instant.now().getEpochSecond() / 86_400L;
+        long todayWindowMs = todayEpochDay * 86_400_000L;
+        String preboundDeltaId = "ext:0:" + todayWindowMs + ":EXT-CO-INTRA:999:999";
+        redisTemplate.opsForHash().putAll("einv:dedupe-ledger:{EXT-CRASH-BIND}", Map.of(
+                "state", "CLAIMED",
+                "companyId", "EXT-CO-INTRA",
+                "sourceId", "0:999",
+                "claimedAtMs", "1",
+                "deltaId", preboundDeltaId,
+                "deltaPoints", "10"
+        ));
+        // Simulate projector already applied that delta before crash on today's bucket
+        redisTemplate.opsForSet().add(
+                "einv:{leaderboard}:processed-deltas:" + todayEpochDay,
+                preboundDeltaId
+        );
+        assertEquals(202, postJson("/api/invoices/simulate", Map.of(
+                "invoiceId", "EXT-CRASH-BIND",
+                "companyId", "EXT-CO-INTRA"
+        )).statusCode());
+        waitForLedgerState("EXT-CRASH-BIND", "EMITTED");
+        assertEquals(preboundDeltaId, redisTemplate.opsForHash().get("einv:dedupe-ledger:{EXT-CRASH-BIND}", "deltaId"));
+
+        // Send a subsequent fresh invoice for EXT-CO-INTRA and wait for projector convergence -> total must be 20L (10 + 0 + 10)
+        assertEquals(202, postJson("/api/invoices/simulate", Map.of(
+                "invoiceId", "EXT-CRASH-AFTER",
+                "companyId", "EXT-CO-INTRA"
+        )).statusCode());
+        waitForPoints("EXT-CO-INTRA", 20L);
+
+        // 6b. Finding 02 Chaos Drill: Kafka ACK succeeded for batch {A, B} (+20 pts via manifest), crash happened
+        //     mid-EMIT leaving A=EMITTED and B=CLAIMED with storedDeltaPoints=0 -> split-poll recovery of B
+        //     MUST reuse manifest deltaId and NOT double-count (+20 total, NEVER +30)!
+        String sharedManifestDeltaId = "ext:0:" + todayWindowMs + ":EXT-CO-SPLIT-LIVE:500:501";
+        redisTemplate.opsForValue().set(
+                "einv:dedupe-manifest:{" + sharedManifestDeltaId + "}",
+                "{\"deltaId\":\"" + sharedManifestDeltaId + "\",\"companyId\":\"EXT-CO-SPLIT-LIVE\",\"deltaPoints\":20,\"windowStartMs\":" + todayWindowMs + ",\"invoiceCount\":2}"
+        );
+        redisTemplate.opsForSet().add(
+                "einv:{leaderboard}:processed-deltas:" + todayEpochDay,
+                sharedManifestDeltaId
+        );
+        redisTemplate.opsForZSet().incrementScore("einv:{leaderboard}:board", "EXT-CO-SPLIT-LIVE", 20.0);
+        redisTemplate.opsForHash().putAll("einv:dedupe-ledger:{EXT-SPLIT-A}", Map.of(
+                "state", "EMITTED",
+                "companyId", "EXT-CO-SPLIT-LIVE",
+                "sourceId", "old:0:500",
+                "claimedAtMs", "1",
+                "deltaId", sharedManifestDeltaId
+        ));
+        redisTemplate.opsForHash().putAll("einv:dedupe-ledger:{EXT-SPLIT-B}", Map.of(
+                "state", "CLAIMED",
+                "companyId", "EXT-CO-SPLIT-LIVE",
+                "sourceId", "old:0:501",
+                "claimedAtMs", "1",
+                "deltaId", sharedManifestDeltaId
+        ));
+        assertEquals(202, postJson("/api/invoices/simulate", Map.of(
+                "invoiceId", "EXT-SPLIT-B",
+                "companyId", "EXT-CO-SPLIT-LIVE"
+        )).statusCode());
+        waitForLedgerState("EXT-SPLIT-B", "EMITTED");
+        assertEquals(20L, getJson("/api/companies/EXT-CO-SPLIT-LIVE/points").path("points").asLong());
+
+        // 7. Replay duplicate + conflict -> duplicate ignored, conflict routed to invoice-events.DLT
         assertEquals(202, postJson("/api/invoices/simulate", Map.of("invoiceId", "EXT-CHAOS-1", "companyId", "EXT-CO-CHAOS")).statusCode());
         assertEquals(202, postJson("/api/invoices/simulate", Map.of("invoiceId", "EXT-CHAOS-1", "companyId", "EXT-HIJACK")).statusCode());
 
-        List<ConsumerRecord<String, String>> dlt = drainDltRecords(1);
+        List<ConsumerRecord<String, String>> dlt = drainDltRecords(2);
         assertTrue(dlt.stream().anyMatch(rec -> {
             var h = rec.headers().lastHeader("x-dlt-reason");
             return h != null

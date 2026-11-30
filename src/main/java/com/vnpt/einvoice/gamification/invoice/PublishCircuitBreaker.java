@@ -155,7 +155,7 @@ public class PublishCircuitBreaker {
             return;
         }
         if (current.state() == State.CLOSED) {
-            window.recordSuccess();
+            window.recordSuccess(epoch);
             return;
         }
         while (true) {
@@ -168,7 +168,6 @@ public class PublishCircuitBreaker {
             if (nextSuccesses >= halfOpenMaxProbes) {
                 BreakerSnapshot next = new BreakerSnapshot(State.CLOSED, 0L, snap.epoch() + 1L, 0, 0);
                 if (snapshot.compareAndSet(snap, next)) {
-                    window.reset();
                     return;
                 }
             } else {
@@ -200,7 +199,7 @@ public class PublishCircuitBreaker {
         }
         boolean shouldTrip = false;
         if (current.state() == State.CLOSED) {
-            shouldTrip = window.recordFailure();
+            shouldTrip = window.recordFailure(epoch);
             if (!shouldTrip) {
                 return;
             }
@@ -213,7 +212,6 @@ public class PublishCircuitBreaker {
             if (snap.state() == State.HALF_OPEN || (snap.state() == State.CLOSED && shouldTrip)) {
                 BreakerSnapshot next = new BreakerSnapshot(State.OPEN, System.nanoTime(), snap.epoch() + 1L, 0, 0);
                 if (snapshot.compareAndSet(snap, next)) {
-                    window.reset();
                     return;
                 }
             } else {
@@ -238,6 +236,7 @@ public class PublishCircuitBreaker {
         private final byte[] ring;
         private final int failureThreshold;
         private final int failureRateThresholdPct;
+        private long windowEpoch;
         private int head;
         private int count;
         private int failures;
@@ -248,21 +247,34 @@ public class PublishCircuitBreaker {
             this.failureRateThresholdPct = failureRateThresholdPct;
         }
 
-        synchronized void recordSuccess() {
+        synchronized void recordSuccess(long epoch) {
+            if (epoch < this.windowEpoch) {
+                return;
+            }
+            if (epoch > this.windowEpoch) {
+                resetForEpoch(epoch);
+            }
             append(SUCCESS);
         }
 
-        synchronized boolean recordFailure() {
+        synchronized boolean recordFailure(long epoch) {
+            if (epoch < this.windowEpoch) {
+                return false;
+            }
+            if (epoch > this.windowEpoch) {
+                resetForEpoch(epoch);
+            }
             append(FAILURE);
             return failures >= failureThreshold
                     && (failures * 100L) >= ((long) count * failureRateThresholdPct);
         }
 
-        synchronized void reset() {
+        private void resetForEpoch(long epoch) {
             Arrays.fill(ring, EMPTY);
             head = 0;
             count = 0;
             failures = 0;
+            this.windowEpoch = epoch;
         }
 
         private void append(byte outcome) {

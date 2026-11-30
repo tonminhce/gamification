@@ -20,9 +20,12 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.eq;
@@ -199,5 +202,82 @@ class LeaderboardServiceTest {
             blocker.countDown();
             assertEquals(999L, slowRefresh.get().entries().getFirst().points());
         }
+    }
+
+    @Test
+    void staleMaxMsBypassIsSingleFlightAcrossConcurrentReaders() throws Exception {
+        Set<ZSetOperations.TypedTuple<String>> initial = new LinkedHashSet<>();
+        initial.add(new DefaultTypedTuple<>("COMPANY-A", 100.0));
+        Set<ZSetOperations.TypedTuple<String>> refreshed = new LinkedHashSet<>();
+        refreshed.add(new DefaultTypedTuple<>("COMPANY-A", 999.0));
+
+        CountDownLatch primaryRefreshStarted = new CountDownLatch(1);
+        CountDownLatch releasePrimaryRefresh = new CountDownLatch(1);
+        CountDownLatch bypassStarted = new CountDownLatch(1);
+        CountDownLatch releaseBypass = new CountDownLatch(1);
+        AtomicInteger bypassCalls = new AtomicInteger();
+
+        when(zSetOperations.reverseRangeWithScores(KEY, 0, 99))
+                .thenReturn(initial)
+                .thenAnswer(inv -> {
+                    primaryRefreshStarted.countDown();
+                    releasePrimaryRefresh.await(5, TimeUnit.SECONDS);
+                    return refreshed;
+                });
+        when(zSetOperations.reverseRangeWithScores(KEY, 0, 9)).thenAnswer(inv -> {
+            bypassCalls.incrementAndGet();
+            bypassStarted.countDown();
+            releaseBypass.await(5, TimeUnit.SECONDS);
+            return refreshed;
+        });
+
+        LeaderboardService cachedService = new LeaderboardService(redisTemplate, new DiscountService(), KEY, 20L, 40L);
+        assertEquals(100L, cachedService.top(10).entries().getFirst().points());
+
+        Thread.sleep(60L);
+        int stormThreads = 10;
+        try (var pool = Executors.newFixedThreadPool(stormThreads + 1)) {
+            Future<LeaderboardResponse> slowRefresh = pool.submit(() -> cachedService.top(10));
+            primaryRefreshStarted.await(5, TimeUnit.SECONDS);
+
+            CyclicBarrier barrier = new CyclicBarrier(stormThreads);
+            List<Future<LeaderboardResponse>> readers = new ArrayList<>(stormThreads);
+            for (int i = 0; i < stormThreads; i++) {
+                readers.add(pool.submit(() -> {
+                    barrier.await(5, TimeUnit.SECONDS);
+                    return cachedService.top(10);
+                }));
+            }
+
+            bypassStarted.await(5, TimeUnit.SECONDS);
+            // Hold bypass slightly so concurrent storm threads hit staleBypassRefreshing=true
+            Thread.sleep(30L);
+            releaseBypass.countDown();
+            releasePrimaryRefresh.countDown();
+
+            for (Future<LeaderboardResponse> reader : readers) {
+                assertEquals(1, reader.get(5, TimeUnit.SECONDS).entries().size());
+            }
+            assertEquals(999L, slowRefresh.get(5, TimeUnit.SECONDS).entries().getFirst().points());
+        }
+
+        // Only 1 bypass thread hit Redis during the entire contended storm instead of 10!
+        assertEquals(1, bypassCalls.get());
+        verify(zSetOperations, times(1)).reverseRangeWithScores(KEY, 0, 9);
+    }
+
+    @Test
+    void roundsScoresConsistentlyAcrossTopPointsDiscountAndSummary() {
+        Set<ZSetOperations.TypedTuple<String>> tuples = new LinkedHashSet<>();
+        tuples.add(new DefaultTypedTuple<>("CO-ROUND", 99.9999999));
+        when(zSetOperations.reverseRangeWithScores(KEY, 0, 0)).thenReturn(tuples);
+        when(zSetOperations.score(KEY, "CO-ROUND")).thenReturn(99.9999999);
+        doReturn(List.of("99.9999999", "0")).when(redisTemplate)
+                .execute(ArgumentMatchers.<RedisScript<List<?>>>any(), eq(List.of(KEY)), eq("CO-ROUND"));
+
+        assertEquals(100L, service.top(1).entries().getFirst().points());
+        assertEquals(100L, service.points("CO-ROUND").points());
+        assertEquals(5, service.discount("CO-ROUND").discountPercent());
+        assertEquals(100L, service.summary("CO-ROUND").points());
     }
 }
