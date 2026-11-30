@@ -22,6 +22,75 @@ data:
   APP_LEDGER_AUTHORITATIVE_ENABLED: "true"
   APP_LEDGER_AUTHORITATIVE_DISCOUNT_ENABLED: "true"
   APP_LEDGER_LIFETIME_DEDUPE_ENABLED: "true"
+  APP_LEDGER_TYPE: "jdbc"
+  APP_LEDGER_JDBC_URL: "jdbc:postgresql://postgres-rw:5432/gamification"
+  APP_LEDGER_JDBC_USERNAME: "gamification"
+  APP_RECONCILIATION_ENABLED: "true"
+  APP_SNAPSHOT_GENERATION_RETENTION_SECONDS: "3600"
+---
+# Shared distributed PostgreSQL 16 backing JdbcAuthoritativeRewardLedger across Read API, Streams, and Projector pods.
+# In production, point APP_LEDGER_JDBC_URL / APP_LEDGER_JDBC_PASSWORD at an HA PostgreSQL cluster (e.g. CloudNativePG).
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres-rw
+spec:
+  serviceName: postgres-rw
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres-rw
+  template:
+    metadata:
+      labels:
+        app: postgres-rw
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          ports:
+            - containerPort: 5432
+              name: pg
+          env:
+            - name: POSTGRES_DB
+              value: gamification
+            - name: POSTGRES_USER
+              value: gamification
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: gamification-admin-secret
+                  key: APP_LEDGER_JDBC_PASSWORD
+          resources:
+            requests:
+              cpu: "2"
+              memory: "4Gi"
+            limits:
+              cpu: "4"
+              memory: "8Gi"
+          volumeMounts:
+            - name: pg-data
+              mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+    - metadata:
+        name: pg-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 200Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-rw
+spec:
+  selector:
+    app: postgres-rw
+  ports:
+    - name: pg
+      port: 5432
+      targetPort: 5432
 ---
 # Provision APP_ADMIN_TOKEN, APP_SERVICE_TOKEN, and APP_SECURITY_HMAC_SECRET via Vault / ExternalSecrets
 # before deploying; SnapshotController and ApiSecurityFilter fail closed if empty or placeholder.

@@ -26,6 +26,7 @@ public final class LeaderboardKeyspace {
     private final String leaderboardKey;
     private final String processedDeltaSetPrefix;
     private final String rebuildLockKeyOverride;
+    private final String activeGenerationKeyOverride;
     private final int shardCount;
 
     public LeaderboardKeyspace(
@@ -33,7 +34,7 @@ public final class LeaderboardKeyspace {
             String configuredLeaderboardKey,
             String configuredProcessedDeltaPrefix
     ) {
-        this(namespace, configuredLeaderboardKey, configuredProcessedDeltaPrefix, 1, null);
+        this(namespace, configuredLeaderboardKey, configuredProcessedDeltaPrefix, 1, null, null);
     }
 
     @Autowired
@@ -43,7 +44,7 @@ public final class LeaderboardKeyspace {
             @Value("${app.leaderboard.processed-delta-set:}") String configuredProcessedDeltaPrefix,
             @Value("${app.leaderboard.shards:1}") int shardCount
     ) {
-        this(namespace, configuredLeaderboardKey, configuredProcessedDeltaPrefix, shardCount, null);
+        this(namespace, configuredLeaderboardKey, configuredProcessedDeltaPrefix, shardCount, null, null);
     }
 
     private LeaderboardKeyspace(
@@ -51,7 +52,8 @@ public final class LeaderboardKeyspace {
             String configuredLeaderboardKey,
             String configuredProcessedDeltaPrefix,
             int shardCount,
-            String rebuildLockKeyOverride
+            String rebuildLockKeyOverride,
+            String activeGenerationKeyOverride
     ) {
         String baseNs = normalize(namespace, DEFAULT_NAMESPACE);
         String resolvedLeaderboard = (configuredLeaderboardKey != null && !configuredLeaderboardKey.isBlank())
@@ -70,6 +72,7 @@ public final class LeaderboardKeyspace {
         this.processedDeltaSetPrefix = resolvedProcessedPrefix;
         this.shardCount = Math.max(1, shardCount);
         this.rebuildLockKeyOverride = rebuildLockKeyOverride;
+        this.activeGenerationKeyOverride = activeGenerationKeyOverride;
     }
 
     public static LeaderboardKeyspace defaultKeyspace() {
@@ -78,14 +81,14 @@ public final class LeaderboardKeyspace {
 
     public static LeaderboardKeyspace fromNamespace(String namespace) {
         String ns = normalize(namespace, DEFAULT_NAMESPACE);
-        return new LeaderboardKeyspace(ns, ns + ":board", ns + ":processed-deltas", 1, null);
+        return new LeaderboardKeyspace(ns, ns + ":board", ns + ":processed-deltas", 1, null, null);
     }
 
     public static LeaderboardKeyspace fromKeys(String leaderboardKey, String processedDeltaSetPrefix) {
         String lb = normalize(leaderboardKey, DEFAULT_NAMESPACE + ":board");
         String ns = inferNamespace(lb);
         String pds = normalize(processedDeltaSetPrefix, ns + ":processed-deltas");
-        return new LeaderboardKeyspace(ns, lb, pds, 1, null);
+        return new LeaderboardKeyspace(ns, lb, pds, 1, null, null);
     }
 
     public int shardCount() {
@@ -112,7 +115,45 @@ public final class LeaderboardKeyspace {
             throw new IllegalArgumentException("Shard index out of range: " + shardIndex + " for shardCount=" + shardCount);
         }
         String shardNs = shardNamespace(namespace, shardIndex);
-        return new LeaderboardKeyspace(shardNs, shardNs + ":board", shardNs + ":processed-deltas", 1, null);
+        int genIdx = shardNs.indexOf(":gen:");
+        String shardLockOverride = genIdx > 0
+                ? shardNs.substring(0, genIdx) + ":rebuild-lock"
+                : null;
+        return new LeaderboardKeyspace(
+                shardNs,
+                shardNs + ":board",
+                shardNs + ":processed-deltas",
+                1,
+                shardLockOverride,
+                activeGenerationKey()
+        );
+    }
+
+    /**
+     * Returns a generation-scoped keyspace under {@code :gen:<generation>} preserving the shared
+     * root {@code activeGenerationKey()} pointer and per-shard Redis Cluster hash tags so ALL
+     * shards publish a rebuild atomically in a single pointer write.
+     */
+    public LeaderboardKeyspace withGeneration(String generation) {
+        if (generation == null || generation.isBlank() || "default".equals(generation.trim())) {
+            return this;
+        }
+        String rootNs = rootNamespace(namespace);
+        String genNs = rootNs + ":gen:" + generation.trim();
+        return new LeaderboardKeyspace(
+                genNs,
+                genNs + ":board",
+                genNs + ":processed-deltas",
+                shardCount,
+                rootNs + ":rebuild-lock",
+                activeGenerationKey()
+        );
+    }
+
+    public String activeGenerationKey() {
+        return activeGenerationKeyOverride != null
+                ? activeGenerationKeyOverride
+                : rootNamespace(namespace) + ":active-gen";
     }
 
     /**
@@ -130,7 +171,8 @@ public final class LeaderboardKeyspace {
                 shadowNs + ":board",
                 shadowNs + ":processed-deltas",
                 1,
-                rebuildLockKey()
+                rebuildLockKey(),
+                activeGenerationKey()
         );
     }
 
@@ -236,6 +278,15 @@ public final class LeaderboardKeyspace {
         }
         int lastColon = leaderboardKey.lastIndexOf(':');
         return lastColon > 0 ? leaderboardKey.substring(0, lastColon) : leaderboardKey;
+    }
+
+    private static String rootNamespace(String ns) {
+        int genIdx = ns.indexOf(":gen:");
+        if (genIdx > 0) {
+            return ns.substring(0, genIdx);
+        }
+        int shadowIdx = ns.indexOf(":shadow:");
+        return shadowIdx > 0 ? ns.substring(0, shadowIdx) : ns;
     }
 
     private static String normalize(String value, String fallback) {

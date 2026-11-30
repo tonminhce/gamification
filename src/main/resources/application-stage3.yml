@@ -59,8 +59,19 @@ app:
     authoritative-enabled: ${APP_LEDGER_AUTHORITATIVE_ENABLED:true}
     authoritative-discount-enabled: ${APP_LEDGER_AUTHORITATIVE_DISCOUNT_ENABLED:true}
     lifetime-dedupe-enabled: ${APP_LEDGER_LIFETIME_DEDUPE_ENABLED:true}
+    type: ${APP_LEDGER_TYPE:jdbc}
+    jdbc-url: ${APP_LEDGER_JDBC_URL:jdbc:postgresql://postgres-rw:5432/gamification}
+    jdbc-username: ${APP_LEDGER_JDBC_USERNAME:gamification}
+    jdbc-password: ${APP_LEDGER_JDBC_PASSWORD:}
+    jdbc-max-pool-size: ${APP_LEDGER_JDBC_MAX_POOL_SIZE:48}
     dir: ${APP_LEDGER_DIR:/var/lib/gamification/reward-ledger}
     sync-writes: ${APP_LEDGER_SYNC_WRITES:true}
+  reconciliation:
+    enabled: ${APP_RECONCILIATION_ENABLED:true}
+    interval-ms: ${APP_RECONCILIATION_INTERVAL_MS:30000}
+    auto-repair: ${APP_RECONCILIATION_AUTO_REPAIR:true}
+  snapshot:
+    generation-retention-seconds: ${APP_SNAPSHOT_GENERATION_RETENTION_SECONDS:3600}
   ingest:
     max-in-flight: 400000
     ack-mode: ${APP_INGEST_ACK_MODE:broker-ack}

@@ -1,6 +1,7 @@
 package com.vnpt.einvoice.gamification.streams;
 
 import com.vnpt.einvoice.gamification.event.InvoiceIssuedEvent;
+import com.vnpt.einvoice.gamification.event.InvoiceLifecycleMachine;
 import com.vnpt.einvoice.gamification.ledger.DedupeLedger;
 import com.vnpt.einvoice.gamification.metrics.RewardMetrics;
 import org.apache.kafka.common.header.internals.RecordHeaders;
@@ -194,10 +195,9 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
         }
 
         long eventTs = Math.max(0L, rawTs);
-        String dedupeKey = event.dedupeKey();
 
         if (lifetimeDedupeEnabled && lifetimeStore != null) {
-            processWithLifetimeStore(record, invoiceId, dedupeKey, event);
+            processWithLifetimeStore(record, invoiceId, event, eventTs);
             return;
         }
 
@@ -219,70 +219,92 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
         }
 
         if (externalLedger != null) {
-            processWithExternalLedger(record, dedupeKey, event, eventTs);
+            processWithExternalLedger(record, event.dedupeKey(), event, eventTs);
             return;
         }
 
-        if (!seen.mightContain(dedupeKey, cutoff)) {
+        if (!seen.mightContain(invoiceId, cutoff)) {
             metrics.recordBloomNegativeSkip();
-            claimAndForward(record, dedupeKey, event.companyId(), eventTs);
+            InvoiceLifecycleMachine.TransitionResult result =
+                    InvoiceLifecycleMachine.transition(null, event, Instant.ofEpochMilli(eventTs));
+            applyWindowTransition(record, invoiceId, event, eventTs, result);
             return;
         }
 
         metrics.recordBloomHit();
-        String existingCompany = findActiveClaim(dedupeKey, cutoff, maxObservedTimestamp);
-        if (existingCompany == null) {
-            claimAndForward(record, dedupeKey, event.companyId(), eventTs);
+        InvoiceLifecycleMachine.InvoiceLifecycleState existingState =
+                findLatestClaim(invoiceId, cutoff, maxObservedTimestamp);
+        InvoiceLifecycleMachine.TransitionResult result =
+                InvoiceLifecycleMachine.transition(existingState, event, Instant.ofEpochMilli(eventTs));
+        applyWindowTransition(record, invoiceId, event, eventTs, result);
+    }
+
+    private void applyWindowTransition(
+            Record<String, InvoiceIssuedEvent> record,
+            String invoiceId,
+            InvoiceIssuedEvent event,
+            long eventTs,
+            InvoiceLifecycleMachine.TransitionResult result
+    ) {
+        if (result.isConflict()) {
+            metrics.recordDedupeConflict();
+            log.warn(
+                    "Invoice conflict rejected: invoiceId={} existingCompany={} incomingCompany={}",
+                    invoiceId,
+                    result.nextState() != null ? result.nextState().companyId() : "",
+                    event.companyId()
+            );
+            forwardToDlt(record, CONFLICT_VALUE);
             return;
         }
-
-        if (existingCompany.equals(event.companyId())) {
+        if (result.stateChanged() && result.nextState() != null) {
+            store.put(invoiceId, InvoiceLifecycleMachine.serialize(result.nextState()), eventTs);
+            seen.add(invoiceId, eventTs);
+        }
+        if (result.emittedDelta() != 0L) {
+            metrics.recordDedupeUnique();
+            context.forward(
+                    record.withValue(event.withEmittedPointsDelta(result.emittedDelta())),
+                    RewardTopology.REKEY_BY_COMPANY
+            );
+        } else {
             metrics.recordDedupeDuplicate();
-            return;
         }
-
-        metrics.recordDedupeConflict();
-        log.warn(
-                "Invoice conflict rejected: invoiceId={} existingCompany={} incomingCompany={}",
-                invoiceId,
-                existingCompany,
-                event.companyId()
-        );
-        forwardToDlt(record, CONFLICT_VALUE);
     }
 
     private void processWithLifetimeStore(
             Record<String, InvoiceIssuedEvent> record,
             String invoiceId,
-            String dedupeKey,
-            InvoiceIssuedEvent event
+            InvoiceIssuedEvent event,
+            long eventTs
     ) {
-        String existingCompany = lifetimeStore.get(dedupeKey);
-        if (existingCompany == null) {
-            // Also verify original issuance ownership if a cancellation arrives before/after issuance.
-            if (event.isReversalOrAdjustment()) {
-                String issuedOwner = lifetimeStore.get(invoiceId);
-                if (issuedOwner != null && !issuedOwner.equals(event.companyId())) {
-                    metrics.recordDedupeConflict();
-                    forwardToDlt(record, CONFLICT_VALUE);
-                    return;
-                }
-            }
-            lifetimeStore.put(dedupeKey, event.companyId());
+        String rawExisting = lifetimeStore.get(invoiceId);
+        InvoiceLifecycleMachine.InvoiceLifecycleState existing =
+                InvoiceLifecycleMachine.deserialize(rawExisting, invoiceId);
+        InvoiceLifecycleMachine.TransitionResult result =
+                InvoiceLifecycleMachine.transition(existing, event, Instant.ofEpochMilli(eventTs));
+
+        if (result.isConflict()) {
+            metrics.recordDedupeConflict();
+            log.warn("Lifetime invoice conflict rejected: invoiceId={} existingCompany={} incomingCompany={}",
+                    invoiceId,
+                    existing != null ? existing.companyId() : "",
+                    event.companyId());
+            forwardToDlt(record, CONFLICT_VALUE);
+            return;
+        }
+        if (result.stateChanged() && result.nextState() != null) {
+            lifetimeStore.put(invoiceId, InvoiceLifecycleMachine.serialize(result.nextState()));
+        }
+        if (result.emittedDelta() != 0L) {
             metrics.recordDedupeUnique();
-            context.forward(record, RewardTopology.REKEY_BY_COMPANY);
+            context.forward(
+                    record.withValue(event.withEmittedPointsDelta(result.emittedDelta())),
+                    RewardTopology.REKEY_BY_COMPANY
+            );
             return;
         }
-
-        if (existingCompany.equals(event.companyId())) {
-            metrics.recordDedupeDuplicate();
-            return;
-        }
-
-        metrics.recordDedupeConflict();
-        log.warn("Lifetime invoice conflict rejected: invoiceId={} existingCompany={} incomingCompany={}",
-                invoiceId, existingCompany, event.companyId());
-        forwardToDlt(record, CONFLICT_VALUE);
+        metrics.recordDedupeDuplicate();
     }
 
     private void processWithExternalLedger(
@@ -342,16 +364,18 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
         return event.eventId() != null ? event.eventId() : "local";
     }
 
-    private void claimAndForward(
-            Record<String, InvoiceIssuedEvent> record,
-            String dedupeKey,
-            String companyId,
-            long eventTs
+    private InvoiceLifecycleMachine.InvoiceLifecycleState findLatestClaim(
+            String invoiceId,
+            long cutoff,
+            long upperBound
     ) {
-        store.put(dedupeKey, companyId, eventTs);
-        seen.add(dedupeKey, eventTs);
-        metrics.recordDedupeUnique();
-        context.forward(record, RewardTopology.REKEY_BY_COMPANY);
+        String latest = null;
+        try (WindowStoreIterator<String> iterator = store.fetch(invoiceId, cutoff, upperBound)) {
+            while (iterator.hasNext()) {
+                latest = iterator.next().value;
+            }
+        }
+        return InvoiceLifecycleMachine.deserialize(latest, invoiceId);
     }
 
     private void forwardToDlt(Record<String, InvoiceIssuedEvent> record, byte[] reason) {
@@ -362,15 +386,6 @@ public class DedupeProcessor implements Processor<String, InvoiceIssuedEvent, St
                 new Record<>(record.key(), record.value(), record.timestamp(), dltHeaders),
                 RewardTopology.CONFLICT_DLT_SINK
         );
-    }
-
-    private String findActiveClaim(String dedupeKey, long cutoff, long upperBound) {
-        try (WindowStoreIterator<String> iterator = store.fetch(dedupeKey, cutoff, upperBound)) {
-            if (iterator.hasNext()) {
-                return iterator.next().value;
-            }
-        }
-        return null;
     }
 
     private static final class TimeBucketedBloomFilter {

@@ -1,6 +1,7 @@
 package com.vnpt.einvoice.gamification.snapshot;
 
 import com.vnpt.einvoice.gamification.api.ApiErrorResponse;
+import com.vnpt.einvoice.gamification.leaderboard.LeaderboardReconciliationService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -44,6 +45,7 @@ public class SnapshotController {
     );
 
     private final LeaderboardSnapshotService snapshotService;
+    private final LeaderboardReconciliationService reconciliationService;
     private final byte[] expectedTokenBytes;
     private final boolean requireToken;
     private final boolean placeholderRejected;
@@ -56,13 +58,23 @@ public class SnapshotController {
         this(snapshotService, adminToken, false);
     }
 
+    public SnapshotController(
+            LeaderboardSnapshotService snapshotService,
+            String adminToken,
+            boolean requireToken
+    ) {
+        this(snapshotService, null, adminToken, requireToken);
+    }
+
     @Autowired
     public SnapshotController(
             LeaderboardSnapshotService snapshotService,
+            @Autowired(required = false) LeaderboardReconciliationService reconciliationService,
             @Value("${app.admin.token:}") String adminToken,
             @Value("${app.admin.require-token:false}") boolean requireToken
     ) {
         this.snapshotService = snapshotService;
+        this.reconciliationService = reconciliationService;
         this.requireToken = requireToken;
         String trimmed = adminToken != null ? adminToken.trim() : "";
         boolean isPlaceholder = isUnsafePlaceholder(trimmed);
@@ -112,6 +124,34 @@ public class SnapshotController {
         return ResponseEntity.ok(allowDataGap
                 ? snapshotService.rebuild(snapshotId, cold, true)
                 : snapshotService.rebuild(snapshotId, cold));
+    }
+
+    @PostMapping("/rollback")
+    ResponseEntity<?> rollback(
+            @RequestHeader(value = ADMIN_TOKEN_HEADER, required = false) String providedToken,
+            @RequestParam String generation
+    ) {
+        ResponseEntity<ApiErrorResponse> authFailure = checkAuth(providedToken);
+        if (authFailure != null) {
+            return authFailure;
+        }
+        String active = snapshotService.rollbackGeneration(generation);
+        return ResponseEntity.ok(java.util.Map.of("activeGeneration", active));
+    }
+
+    @PostMapping("/reconcile")
+    ResponseEntity<?> reconcile(
+            @RequestHeader(value = ADMIN_TOKEN_HEADER, required = false) String providedToken,
+            @RequestParam(defaultValue = "true") boolean repair
+    ) {
+        ResponseEntity<ApiErrorResponse> authFailure = checkAuth(providedToken);
+        if (authFailure != null) {
+            return authFailure;
+        }
+        if (reconciliationService == null) {
+            return ResponseEntity.ok(java.util.Map.of("status", "DISABLED"));
+        }
+        return ResponseEntity.ok(reconciliationService.reconcile(repair));
     }
 
     private ResponseEntity<ApiErrorResponse> checkAuth(String providedToken) {

@@ -42,6 +42,12 @@ public final class EventValidation {
                 || !key.equals(event.invoiceId())) {
             return false;
         }
+        if (event.businessTransactionId() != null && !isValidId(event.businessTransactionId())) {
+            return false;
+        }
+        if (event.invoiceVersion() != null && event.invoiceVersion() < 1L) {
+            return false;
+        }
         String type = event.eventType();
         Long delta = event.pointsDelta();
         if (InvoiceIssuedEvent.TYPE.equals(type)) {

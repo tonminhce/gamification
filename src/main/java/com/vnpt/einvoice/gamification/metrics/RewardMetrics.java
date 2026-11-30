@@ -58,6 +58,9 @@ public class RewardMetrics {
     private final Counter outboxEnqueued;
     private final Counter outboxRelayed;
     private final Counter outboxFailed;
+    private final Counter reconciliationRuns;
+    private final Counter reconciliationDriftCompanies;
+    private final Counter reconciliationRepairedCompanies;
 
     private final AtomicInteger streamsErrorState = new AtomicInteger(0);
     private final AtomicLong lastSnapshotEpochMs = new AtomicLong(0L);
@@ -109,6 +112,9 @@ public class RewardMetrics {
         this.outboxEnqueued = registry.counter("gamification.outbox.enqueued");
         this.outboxRelayed = registry.counter("gamification.outbox.relayed");
         this.outboxFailed = registry.counter("gamification.outbox.failed");
+        this.reconciliationRuns = registry.counter("gamification.reconciliation.runs");
+        this.reconciliationDriftCompanies = registry.counter("gamification.reconciliation.drift.companies");
+        this.reconciliationRepairedCompanies = registry.counter("gamification.reconciliation.repaired.companies");
 
         Gauge.builder("gamification.streams.error", streamsErrorState, AtomicInteger::get)
                 .register(registry);
@@ -294,6 +300,16 @@ public class RewardMetrics {
     public void recordOutboxFailed(int count) {
         if (count > 0) {
             outboxFailed.increment(count);
+        }
+    }
+
+    public void recordReconciliationRun(int driftedCompanies, int repairedCompanies) {
+        reconciliationRuns.increment();
+        if (driftedCompanies > 0) {
+            reconciliationDriftCompanies.increment(driftedCompanies);
+        }
+        if (repairedCompanies > 0) {
+            reconciliationRepairedCompanies.increment(repairedCompanies);
         }
     }
 }

@@ -3,6 +3,7 @@ package com.vnpt.einvoice.gamification.ledger;
 import com.vnpt.einvoice.gamification.event.CompanyRewardDelta;
 import com.vnpt.einvoice.gamification.event.EventValidation;
 import com.vnpt.einvoice.gamification.event.InvoiceIssuedEvent;
+import com.vnpt.einvoice.gamification.event.InvoiceLifecycleMachine;
 import com.vnpt.einvoice.gamification.exception.EventPublishException;
 import com.vnpt.einvoice.gamification.metrics.RewardMetrics;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -153,6 +154,9 @@ public class ExternalLedgerBatchProcessor {
         List<ConsumerRecord<String, InvoiceIssuedEvent>> validUniqueRecords = new ArrayList<>(records.size());
         List<DedupeLedger.ClaimRequest> claimRequests = new ArrayList<>(records.size());
         List<ConsumerRecord<String, InvoiceIssuedEvent>> intraBatchDuplicates = new ArrayList<>();
+        Map<String, InvoiceLifecycleMachine.TransitionResult> lifecycleTransitionsByDedupeKey = new LinkedHashMap<>();
+        Map<String, InvoiceLifecycleMachine.InvoiceLifecycleState> inBatchLifecycle = new LinkedHashMap<>();
+        List<AuthoritativeRewardLedger.InvoiceAwardRecord> zeroDeltaLifecycleRecords = new ArrayList<>();
         List<CompletableFuture<?>> dltFutures = new ArrayList<>();
 
         for (ConsumerRecord<String, InvoiceIssuedEvent> record : records) {
@@ -179,24 +183,45 @@ public class ExternalLedgerBatchProcessor {
 
             InvoiceIssuedEvent event = record.value();
             if (lifetimeDedupeEnabled) {
-                AuthoritativeRewardLedger.CheckResult check = authoritativeLedger.checkInvoice(
-                        event.invoiceId(), event.companyId(), event.isReversalOrAdjustment());
-                if (check.status() == AuthoritativeRewardLedger.CheckResultStatus.COMPANY_CONFLICT) {
+                InvoiceLifecycleMachine.InvoiceLifecycleState existing = inBatchLifecycle.containsKey(event.invoiceId())
+                        ? inBatchLifecycle.get(event.invoiceId())
+                        : authoritativeLedger.findInvoiceAward(event.invoiceId())
+                                .map(AuthoritativeRewardLedger.InvoiceAwardRecord::toLifecycleState)
+                                .orElse(null);
+                InvoiceLifecycleMachine.TransitionResult transition =
+                        InvoiceLifecycleMachine.transition(existing, event, Instant.ofEpochMilli(ts));
+                if (transition.isConflict()) {
                     metrics.recordDedupeConflict();
                     dltFutures.add(sendToDlt(record, CONFLICT_REASON));
                     continue;
                 }
-                if (!event.isReversalOrAdjustment()
-                        && (check.status() == AuthoritativeRewardLedger.CheckResultStatus.ALREADY_AWARDED
-                        || check.status() == AuthoritativeRewardLedger.CheckResultStatus.ALREADY_CANCELLED)) {
-                    metrics.recordDedupeDuplicate();
+                if (transition.stateChanged() && transition.nextState() != null) {
+                    inBatchLifecycle.put(event.invoiceId(), transition.nextState());
+                }
+                if (transition.emittedDelta() == 0L) {
+                    if (transition.stateChanged() && transition.nextState() != null) {
+                        zeroDeltaLifecycleRecords.add(
+                                AuthoritativeRewardLedger.InvoiceAwardRecord.fromLifecycleState(transition.nextState()));
+                    } else {
+                        metrics.recordDedupeDuplicate();
+                    }
                     continue;
                 }
-                if (InvoiceIssuedEvent.CANCELLED_TYPE.equals(event.eventType())
-                        && check.status() == AuthoritativeRewardLedger.CheckResultStatus.ALREADY_CANCELLED) {
-                    metrics.recordDedupeDuplicate();
-                    continue;
-                }
+                event = event.withEmittedPointsDelta(transition.emittedDelta());
+                record = new ConsumerRecord<>(
+                        record.topic(),
+                        record.partition(),
+                        record.offset(),
+                        record.timestamp(),
+                        record.timestampType(),
+                        record.serializedKeySize(),
+                        record.serializedValueSize(),
+                        record.key(),
+                        event,
+                        record.headers(),
+                        record.leaderEpoch()
+                );
+                lifecycleTransitionsByDedupeKey.put(event.dedupeKey(), transition);
             }
 
             String dedupeKey = event.dedupeKey();
@@ -215,6 +240,10 @@ public class ExternalLedgerBatchProcessor {
             ));
         }
 
+        if (lifetimeDedupeEnabled && !zeroDeltaLifecycleRecords.isEmpty()) {
+            authoritativeLedger.recordCommittedInvoices(zeroDeltaLifecycleRecords);
+        }
+
         if (validUniqueRecords.isEmpty()) {
             awaitFutures(dltFutures, "DLT publish failed");
             return;
@@ -228,6 +257,7 @@ public class ExternalLedgerBatchProcessor {
         List<AuthoritativeRewardLedger.InvoiceAwardRecord> lifetimeRecords =
                 lifetimeDedupeEnabled ? new ArrayList<>(validUniqueRecords.size()) : List.of();
         List<RecoveredPreboundItem> recoveredWithDeltaId = new ArrayList<>();
+        List<DuplicateEmittedItem> duplicateEmittedToRepair = new ArrayList<>();
         Map<PreboundKey, DeltaSendGroup> preboundGroups = new LinkedHashMap<>();
         Map<CoalesceKey, UnboundWindowGroup> unboundGroups = new LinkedHashMap<>();
         Map<CoalesceKey, UnboundWindowGroup> rebindGroups = new LinkedHashMap<>();
@@ -236,19 +266,30 @@ public class ExternalLedgerBatchProcessor {
             ConsumerRecord<String, InvoiceIssuedEvent> record = validUniqueRecords.get(i);
             DedupeLedger.ClaimRequest req = claimRequests.get(i);
             DedupeLedger.ClaimResult result = results.get(i);
+            InvoiceLifecycleMachine.TransitionResult transition =
+                    lifecycleTransitionsByDedupeKey.get(record.value().dedupeKey());
 
             switch (result.status()) {
                 case CLAIMED_NEW -> {
                     metrics.recordDedupeUnique();
-                    accumulateOrQueue(record, req, result, emitRequests, lifetimeRecords,
+                    accumulateOrQueue(record, req, result, transition, emitRequests, lifetimeRecords,
                             recoveredWithDeltaId, preboundGroups, unboundGroups);
                 }
                 case RECOVERABLE_CLAIMED_UNEMITTED -> {
                     metrics.recordDedupeLedgerRecovered();
-                    accumulateOrQueue(record, req, result, emitRequests, lifetimeRecords,
+                    accumulateOrQueue(record, req, result, transition, emitRequests, lifetimeRecords,
                             recoveredWithDeltaId, preboundGroups, unboundGroups);
                 }
-                case DUPLICATE_EMITTED -> metrics.recordDedupeDuplicate();
+                case DUPLICATE_EMITTED -> {
+                    metrics.recordDedupeDuplicate();
+                    if (lifetimeDedupeEnabled) {
+                        duplicateEmittedToRepair.add(new DuplicateEmittedItem(
+                                record.value(),
+                                transition,
+                                result.storedDeltaId()
+                        ));
+                    }
+                }
                 case CONFLICT -> {
                     metrics.recordDedupeConflict();
                     log.warn("Invoice conflict rejected by external ledger: invoiceId={} existingCompany={} incomingCompany={}",
@@ -258,6 +299,10 @@ public class ExternalLedgerBatchProcessor {
                 case IN_FLIGHT_CLAIMED_BY_OTHER -> throw new IllegalStateException(
                         "Unexpected unresolved IN_FLIGHT_CLAIMED_BY_OTHER for invoiceId=" + req.invoiceId());
             }
+        }
+
+        if (lifetimeDedupeEnabled && !duplicateEmittedToRepair.isEmpty()) {
+            repairMissingAuthoritativeRecordsFromManifest(duplicateEmittedToRepair);
         }
 
         for (ConsumerRecord<String, InvoiceIssuedEvent> dupRecord : intraBatchDuplicates) {
@@ -287,8 +332,18 @@ public class ExternalLedgerBatchProcessor {
             return;
         }
 
-        Map<String, DeltaSendGroup> finalSendByDeltaId = buildAndBindDeltaGroups(
+        ManifestBuildResult built = buildAndBindDeltaGroups(
                 preboundGroups, unboundGroups, rebindGroups);
+        Map<String, DeltaSendGroup> finalSendByDeltaId = built.sendByDeltaId();
+        List<DedupeLedger.DeltaManifest> newManifests = built.manifests();
+
+        if (lifetimeDedupeEnabled) {
+            for (DedupeLedger.DeltaManifest manifest : newManifests) {
+                if (!manifest.safeInvoiceRecords().isEmpty()) {
+                    authoritativeLedger.stagePendingManifest(manifest);
+                }
+            }
+        }
 
         List<CompletableFuture<SendResult<String, CompanyRewardDelta>>> deltaFutures =
                 new ArrayList<>(finalSendByDeltaId.size());
@@ -323,8 +378,98 @@ public class ExternalLedgerBatchProcessor {
         }
         Instant emittedAt = Instant.now();
         externalLedger.markEmittedBatch(emitRequests, emittedAt);
-        if (lifetimeDedupeEnabled && !lifetimeRecords.isEmpty()) {
-            authoritativeLedger.recordCommittedInvoices(lifetimeRecords);
+        if (lifetimeDedupeEnabled) {
+            for (DedupeLedger.DeltaManifest manifest : newManifests) {
+                if (!manifest.safeInvoiceRecords().isEmpty()) {
+                    authoritativeLedger.commitManifestInvoices(manifest);
+                }
+            }
+            if (!lifetimeRecords.isEmpty()) {
+                authoritativeLedger.recordCommittedInvoices(lifetimeRecords);
+            }
+        }
+    }
+
+    /**
+     * Recovers any manifests staged in {@link AuthoritativeRewardLedger} whose external ledger claim
+     * was already promoted to {@code EMITTED} before a process crash aborted authoritative finalization.
+     */
+    public int recoverPendingAuthoritativeCommits(int limit) {
+        if (!lifetimeDedupeEnabled) {
+            return 0;
+        }
+        List<DedupeLedger.DeltaManifest> pending = authoritativeLedger.findPendingManifests(limit);
+        if (pending.isEmpty()) {
+            return 0;
+        }
+        int recovered = 0;
+        for (DedupeLedger.DeltaManifest manifest : pending) {
+            List<DedupeLedger.ManifestInvoiceEntry> entries = manifest.safeInvoiceRecords();
+            if (entries.isEmpty()) {
+                continue;
+            }
+            DedupeLedger.ManifestInvoiceEntry probe = entries.getFirst();
+            DedupeLedger.ClaimResult check = externalLedger.claim(
+                    probe.invoiceId(),
+                    probe.companyId(),
+                    processorInstanceId + ":recover",
+                    Instant.now(),
+                    Duration.ofMillis(retentionMs)
+            );
+            if (check.status() == DedupeLedger.ClaimStatus.DUPLICATE_EMITTED) {
+                authoritativeLedger.commitManifestInvoices(manifest);
+                recovered += entries.size();
+            }
+        }
+        return recovered;
+    }
+
+    private void repairMissingAuthoritativeRecordsFromManifest(List<DuplicateEmittedItem> items) {
+        Set<String> deltaIdsToFetch = new LinkedHashSet<>();
+        List<DuplicateEmittedItem> needsRepair = new ArrayList<>();
+        for (DuplicateEmittedItem item : items) {
+            var existing = authoritativeLedger.findInvoiceAward(item.event().invoiceId());
+            if (existing.isEmpty() || !existing.get().appliedTxIds().contains(item.event().effectiveTransactionKey())) {
+                needsRepair.add(item);
+                if (item.storedDeltaId() != null && !item.storedDeltaId().isBlank()) {
+                    deltaIdsToFetch.add(item.storedDeltaId());
+                }
+            }
+        }
+        if (needsRepair.isEmpty()) {
+            return;
+        }
+        Map<String, DedupeLedger.DeltaManifest> manifests = deltaIdsToFetch.isEmpty()
+                ? Map.of()
+                : externalLedger.getManifests(deltaIdsToFetch);
+        List<AuthoritativeRewardLedger.InvoiceAwardRecord> fallbackRecords = new ArrayList<>();
+        for (DuplicateEmittedItem item : needsRepair) {
+            DedupeLedger.DeltaManifest manifest = manifests.get(item.storedDeltaId());
+            if (manifest != null && !manifest.safeInvoiceRecords().isEmpty()) {
+                authoritativeLedger.commitManifestInvoices(manifest);
+                continue;
+            }
+            if (item.transition() != null && item.transition().nextState() != null) {
+                fallbackRecords.add(
+                        AuthoritativeRewardLedger.InvoiceAwardRecord.fromLifecycleState(item.transition().nextState()));
+            } else {
+                InvoiceIssuedEvent event = item.event();
+                fallbackRecords.add(new AuthoritativeRewardLedger.InvoiceAwardRecord(
+                        event.invoiceId(),
+                        event.companyId(),
+                        InvoiceIssuedEvent.CANCELLED_TYPE.equals(event.eventType())
+                                ? AuthoritativeRewardLedger.AwardStatus.CANCELLED
+                                : AuthoritativeRewardLedger.AwardStatus.AWARDED,
+                        Math.max(0L, event.effectivePointsDelta()),
+                        Instant.now(),
+                        event.eventId() != null ? event.eventId() : "",
+                        1L,
+                        List.of(event.effectiveTransactionKey())
+                ));
+            }
+        }
+        if (!fallbackRecords.isEmpty()) {
+            authoritativeLedger.recordCommittedInvoices(fallbackRecords);
         }
     }
 
@@ -359,11 +504,11 @@ public class ExternalLedgerBatchProcessor {
             // BEFORE sending to Kafka. Rebind safely via REBIND_UNMANIFESTED CAS into a fresh immutable batch!
             CoalesceKey key = new CoalesceKey(item.partition(), item.windowStart(), item.companyId());
             UnboundWindowGroup group = rebindGroups.computeIfAbsent(key, ignored -> new UnboundWindowGroup(item.offset()));
-            group.add(item.offset(), item.dedupeKey(), item.sourceId(), item.itemPoints(), item.storedDeltaId());
+            group.add(item.offset(), item.dedupeKey(), item.sourceId(), item.itemPoints(), item.storedDeltaId(), item.manifestEntry());
         }
     }
 
-    private Map<String, DeltaSendGroup> buildAndBindDeltaGroups(
+    private ManifestBuildResult buildAndBindDeltaGroups(
             Map<PreboundKey, DeltaSendGroup> preboundGroups,
             Map<CoalesceKey, UnboundWindowGroup> unboundGroups,
             Map<CoalesceKey, UnboundWindowGroup> rebindGroups
@@ -452,7 +597,7 @@ public class ExternalLedgerBatchProcessor {
             externalLedger.putManifests(newManifests, manifestTtl);
         }
 
-        return finalSendByDeltaId;
+        return new ManifestBuildResult(finalSendByDeltaId, newManifests);
     }
 
     private void collectBoundGroupsAndManifests(
@@ -483,12 +628,19 @@ public class ExternalLedgerBatchProcessor {
 
             if (allMatchedProposed) {
                 if (proposedDeltaPoints != 0L) {
+                    List<DedupeLedger.ManifestInvoiceEntry> manifestInvoices = new ArrayList<>();
+                    for (BoundItem item : group.items) {
+                        if (item.manifestEntry() != null) {
+                            manifestInvoices.add(item.manifestEntry());
+                        }
+                    }
                     newManifests.add(new DedupeLedger.DeltaManifest(
                             proposedDeltaId,
                             key.companyId(),
                             proposedDeltaPoints,
                             key.windowStart(),
-                            group.items.size()
+                            group.items.size(),
+                            manifestInvoices
                     ));
                 }
                 DeltaSendGroup sendGroup = finalSendByDeltaId.get(proposedDeltaId);
@@ -584,6 +736,7 @@ public class ExternalLedgerBatchProcessor {
             ConsumerRecord<String, InvoiceIssuedEvent> record,
             DedupeLedger.ClaimRequest req,
             DedupeLedger.ClaimResult result,
+            InvoiceLifecycleMachine.TransitionResult transition,
             List<DedupeLedger.EmitRequest> emitRequests,
             List<AuthoritativeRewardLedger.InvoiceAwardRecord> lifetimeRecords,
             List<RecoveredPreboundItem> recoveredWithDeltaId,
@@ -593,18 +746,37 @@ public class ExternalLedgerBatchProcessor {
         emitRequests.add(new DedupeLedger.EmitRequest(req.invoiceId(), req.sourceId()));
         InvoiceIssuedEvent event = record.value();
         long points = event.effectivePointsDelta();
+        DedupeLedger.ManifestInvoiceEntry manifestEntry = null;
         if (lifetimeDedupeEnabled) {
-            AuthoritativeRewardLedger.AwardStatus awardStatus = InvoiceIssuedEvent.CANCELLED_TYPE.equals(event.eventType())
-                    ? AuthoritativeRewardLedger.AwardStatus.CANCELLED
-                    : AuthoritativeRewardLedger.AwardStatus.AWARDED;
-            lifetimeRecords.add(new AuthoritativeRewardLedger.InvoiceAwardRecord(
-                    event.invoiceId(),
-                    event.companyId(),
-                    awardStatus,
-                    points,
-                    Instant.now(),
-                    event.eventId()
-            ));
+            AuthoritativeRewardLedger.InvoiceAwardRecord awardRecord;
+            if (transition != null && transition.nextState() != null) {
+                awardRecord = AuthoritativeRewardLedger.InvoiceAwardRecord.fromLifecycleState(transition.nextState());
+            } else {
+                AuthoritativeRewardLedger.AwardStatus awardStatus = InvoiceIssuedEvent.CANCELLED_TYPE.equals(event.eventType())
+                        ? AuthoritativeRewardLedger.AwardStatus.CANCELLED
+                        : AuthoritativeRewardLedger.AwardStatus.AWARDED;
+                awardRecord = new AuthoritativeRewardLedger.InvoiceAwardRecord(
+                        event.invoiceId(),
+                        event.companyId(),
+                        awardStatus,
+                        Math.max(0L, points),
+                        Instant.now(),
+                        event.eventId() != null ? event.eventId() : "",
+                        1L,
+                        List.of(event.effectiveTransactionKey())
+                );
+            }
+            lifetimeRecords.add(awardRecord);
+            manifestEntry = new DedupeLedger.ManifestInvoiceEntry(
+                    awardRecord.invoiceId(),
+                    awardRecord.companyId(),
+                    awardRecord.status() == AuthoritativeRewardLedger.AwardStatus.CANCELLED,
+                    awardRecord.netPoints(),
+                    awardRecord.version(),
+                    awardRecord.appliedTxIds(),
+                    awardRecord.lastEventId(),
+                    awardRecord.updatedAt() != null ? awardRecord.updatedAt().toEpochMilli() : System.currentTimeMillis()
+            );
         }
 
         long windowStart = Math.floorDiv(record.timestamp(), windowMs) * windowMs;
@@ -618,7 +790,8 @@ public class ExternalLedgerBatchProcessor {
                     req.sourceId(),
                     result.storedDeltaId(),
                     result.storedDeltaPoints(),
-                    points
+                    points,
+                    manifestEntry
             ));
             return;
         }
@@ -629,7 +802,7 @@ public class ExternalLedgerBatchProcessor {
             group = new UnboundWindowGroup(record.offset());
             unboundGroups.put(key, group);
         }
-        group.add(record.offset(), req.invoiceId(), req.sourceId(), points, "");
+        group.add(record.offset(), req.invoiceId(), req.sourceId(), points, "", manifestEntry);
     }
 
     private static void addPrebound(
@@ -677,6 +850,19 @@ public class ExternalLedgerBatchProcessor {
         }
     }
 
+    private record DuplicateEmittedItem(
+            InvoiceIssuedEvent event,
+            InvoiceLifecycleMachine.TransitionResult transition,
+            String storedDeltaId
+    ) {
+    }
+
+    private record ManifestBuildResult(
+            Map<String, DeltaSendGroup> sendByDeltaId,
+            List<DedupeLedger.DeltaManifest> manifests
+    ) {
+    }
+
     private record RecoveredPreboundItem(
             int partition,
             long offset,
@@ -686,7 +872,8 @@ public class ExternalLedgerBatchProcessor {
             String sourceId,
             String storedDeltaId,
             long storedDeltaPoints,
-            long itemPoints
+            long itemPoints,
+            DedupeLedger.ManifestInvoiceEntry manifestEntry
     ) {
     }
 
@@ -696,7 +883,13 @@ public class ExternalLedgerBatchProcessor {
     private record CoalesceKey(int partition, long windowStart, String companyId) {
     }
 
-    private record BoundItem(String invoiceId, String sourceId, long points, String expectedOldDeltaId) {
+    private record BoundItem(
+            String invoiceId,
+            String sourceId,
+            long points,
+            String expectedOldDeltaId,
+            DedupeLedger.ManifestInvoiceEntry manifestEntry
+    ) {
     }
 
     private static final class UnboundWindowGroup {
@@ -709,14 +902,21 @@ public class ExternalLedgerBatchProcessor {
             this.maxOffset = initialOffset;
         }
 
-        void add(long offset, String invoiceId, String sourceId, long points, String expectedOldDeltaId) {
+        void add(
+                long offset,
+                String invoiceId,
+                String sourceId,
+                long points,
+                String expectedOldDeltaId,
+                DedupeLedger.ManifestInvoiceEntry manifestEntry
+        ) {
             if (offset < minOffset) {
                 minOffset = offset;
             }
             if (offset > maxOffset) {
                 maxOffset = offset;
             }
-            items.add(new BoundItem(invoiceId, sourceId, points, expectedOldDeltaId));
+            items.add(new BoundItem(invoiceId, sourceId, points, expectedOldDeltaId, manifestEntry));
         }
 
         long totalPoints() {

@@ -2,6 +2,7 @@ package com.vnpt.einvoice.gamification.invoice;
 
 import com.vnpt.einvoice.gamification.api.ApiErrorResponse;
 import com.vnpt.einvoice.gamification.api.InvoiceAcceptedResponse;
+import com.vnpt.einvoice.gamification.api.InvoiceAdjustmentRequest;
 import com.vnpt.einvoice.gamification.api.InvoiceBatchAcceptedResponse;
 import com.vnpt.einvoice.gamification.api.InvoiceBatchRequest;
 import com.vnpt.einvoice.gamification.api.InvoiceCancellationRequest;
@@ -96,6 +97,17 @@ public class InvoiceController {
             return forbiddenTenant(request.companyId());
         }
         return ResponseEntity.accepted().body(publisher.publishCancellation(request));
+    }
+
+    @PostMapping("/adjust")
+    ResponseEntity<?> adjust(
+            @Valid @RequestBody InvoiceAdjustmentRequest request,
+            HttpServletRequest httpRequest
+    ) {
+        if (!isTenantAllowed(httpRequest, request.companyId())) {
+            return forbiddenTenant(request.companyId());
+        }
+        return ResponseEntity.accepted().body(publisher.publishAdjustment(request));
     }
 
     @GetMapping("/{invoiceId}/status")

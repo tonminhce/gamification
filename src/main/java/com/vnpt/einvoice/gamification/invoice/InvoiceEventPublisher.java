@@ -1,6 +1,7 @@
 package com.vnpt.einvoice.gamification.invoice;
 
 import com.vnpt.einvoice.gamification.api.InvoiceAcceptedResponse;
+import com.vnpt.einvoice.gamification.api.InvoiceAdjustmentRequest;
 import com.vnpt.einvoice.gamification.api.InvoiceBatchAcceptedResponse;
 import com.vnpt.einvoice.gamification.api.InvoiceCancellationRequest;
 import com.vnpt.einvoice.gamification.api.InvoiceDeliveryStatus;
@@ -187,7 +188,24 @@ public class InvoiceEventPublisher {
                 request.invoiceId(),
                 request.companyId(),
                 Instant.now(),
-                -InvoiceIssuedEvent.DEFAULT_AWARD_POINTS
+                -InvoiceIssuedEvent.DEFAULT_AWARD_POINTS,
+                request.invoiceVersion(),
+                request.businessTransactionId()
+        );
+        return publishLifecycleEvent(event);
+    }
+
+    public InvoiceAcceptedResponse publishAdjustment(InvoiceAdjustmentRequest request) {
+        InvoiceIssuedEvent event = new InvoiceIssuedEvent(
+                fastUuid(),
+                InvoiceIssuedEvent.ADJUSTED_TYPE,
+                InvoiceIssuedEvent.SCHEMA_VERSION,
+                request.invoiceId(),
+                request.companyId(),
+                Instant.now(),
+                request.pointsDelta(),
+                request.invoiceVersion(),
+                request.businessTransactionId()
         );
         return publishLifecycleEvent(event);
     }

@@ -108,6 +108,23 @@ services:
       timeout: 3s
       retries: 15
 
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: gamification
+      POSTGRES_USER: gamification
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-gamification-dev}
+    ports:
+      - "${POSTGRES_PORT:-25432}:5432"
+    volumes:
+      - stage3-postgres-data:/var/lib/postgresql/data
+      - ./postgres/reward_ledger_schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gamification -d gamification"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
   prometheus:
     image: prom/prometheus:v3.2.1
     ports:
@@ -132,3 +149,4 @@ volumes:
   stage3-kafka2-data:
   stage3-kafka3-data:
   stage3-redis-data:
+  stage3-postgres-data:

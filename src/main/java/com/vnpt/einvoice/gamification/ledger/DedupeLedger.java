@@ -98,7 +98,33 @@ public interface DedupeLedger {
     record BoundDelta(String deltaId, long deltaPoints) {
     }
 
-    record DeltaManifest(String deltaId, String companyId, long deltaPoints, long windowStartMs, int invoiceCount) {
+    record ManifestInvoiceEntry(
+            String invoiceId,
+            String companyId,
+            boolean cancelled,
+            long netPoints,
+            long version,
+            List<String> appliedTxIds,
+            String lastEventId,
+            long updatedAtMs
+    ) {
+    }
+
+    record DeltaManifest(
+            String deltaId,
+            String companyId,
+            long deltaPoints,
+            long windowStartMs,
+            int invoiceCount,
+            List<ManifestInvoiceEntry> invoiceRecords
+    ) {
+        public DeltaManifest(String deltaId, String companyId, long deltaPoints, long windowStartMs, int invoiceCount) {
+            this(deltaId, companyId, deltaPoints, windowStartMs, invoiceCount, List.of());
+        }
+
+        public List<ManifestInvoiceEntry> safeInvoiceRecords() {
+            return invoiceRecords != null ? invoiceRecords : List.of();
+        }
     }
 
     record EmitRequest(String invoiceId, String sourceId) {

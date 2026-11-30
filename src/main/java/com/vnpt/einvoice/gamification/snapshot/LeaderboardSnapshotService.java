@@ -133,6 +133,14 @@ public class LeaderboardSnapshotService {
             return 0
             """;
 
+    private static final String ACTIVATE_GENERATION_LUA = """
+            if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+                return redis.error_reply('rebuild lock lost')
+            end
+            redis.call('SET', KEYS[2], ARGV[2])
+            return 1
+            """;
+
     private static final String SWAP_SHADOW_TO_LIVE_LUA = """
             if redis.call('GET', KEYS[1]) ~= ARGV[1] then
                 return redis.error_reply('rebuild lock lost')
@@ -171,6 +179,7 @@ public class LeaderboardSnapshotService {
     private final String consumerGroupId;
     private final int partitions;
     private final long markerTtlSeconds;
+    private final long generationRetentionSeconds;
     private final Path snapshotDir;
     private final long rebuildIdleTimeoutNanos;
     private final long lockRenewIntervalNanos;
@@ -178,6 +187,7 @@ public class LeaderboardSnapshotService {
     private final DefaultRedisScript<Long> extendLockScript;
     private final DefaultRedisScript<Long> releaseLockScript;
     private final DefaultRedisScript<Long> swapShadowScript;
+    private final DefaultRedisScript<Long> activateGenScript;
     private final AtomicBoolean localRebuildInProgress = new AtomicBoolean(false);
 
     public LeaderboardSnapshotService(
@@ -227,6 +237,7 @@ public class LeaderboardSnapshotService {
             @Value("${spring.kafka.consumer.group-id:einvoice-gamification}") String consumerGroupId,
             @Value("${app.kafka.delta-partitions:${app.kafka.partitions:12}}") int partitions,
             @Value("${app.reward.batch-marker-ttl-seconds:604800}") long markerTtlSeconds,
+            @Value("${app.snapshot.generation-retention-seconds:3600}") long generationRetentionSeconds,
             @Value("${app.snapshot.dir:./data/snapshots}") String snapshotDir
     ) {
         this(
@@ -242,6 +253,7 @@ public class LeaderboardSnapshotService {
                 consumerGroupId,
                 partitions,
                 markerTtlSeconds,
+                generationRetentionSeconds,
                 snapshotDir,
                 DEFAULT_REBUILD_IDLE_TIMEOUT_MS,
                 DEFAULT_LOCK_RENEW_INTERVAL_MS
@@ -277,6 +289,7 @@ public class LeaderboardSnapshotService {
                 consumerGroupId,
                 partitions,
                 markerTtlSeconds,
+                3600L,
                 snapshotDir,
                 rebuildIdleTimeoutMs,
                 lockRenewIntervalMs
@@ -300,6 +313,44 @@ public class LeaderboardSnapshotService {
             long rebuildIdleTimeoutMs,
             long lockRenewIntervalMs
     ) {
+        this(
+                redisTemplate,
+                applyService,
+                keyspace,
+                leaderboardService,
+                kafkaConnectionDetails,
+                kafkaProperties,
+                listenerRegistry,
+                metrics,
+                deltaTopic,
+                consumerGroupId,
+                partitions,
+                markerTtlSeconds,
+                3600L,
+                snapshotDir,
+                rebuildIdleTimeoutMs,
+                lockRenewIntervalMs
+        );
+    }
+
+    LeaderboardSnapshotService(
+            StringRedisTemplate redisTemplate,
+            LeaderboardApplyService applyService,
+            LeaderboardKeyspace keyspace,
+            LeaderboardService leaderboardService,
+            KafkaConnectionDetails kafkaConnectionDetails,
+            KafkaProperties kafkaProperties,
+            KafkaListenerEndpointRegistry listenerRegistry,
+            RewardMetrics metrics,
+            String deltaTopic,
+            String consumerGroupId,
+            int partitions,
+            long markerTtlSeconds,
+            long generationRetentionSeconds,
+            String snapshotDir,
+            long rebuildIdleTimeoutMs,
+            long lockRenewIntervalMs
+    ) {
         this.redisTemplate = redisTemplate;
         this.applyService = applyService;
         this.keyspace = keyspace;
@@ -313,6 +364,7 @@ public class LeaderboardSnapshotService {
         this.consumerGroupId = consumerGroupId;
         this.partitions = Math.max(1, partitions);
         this.markerTtlSeconds = Math.max(60L, markerTtlSeconds);
+        this.generationRetentionSeconds = Math.max(60L, generationRetentionSeconds);
         this.snapshotDir = Path.of(snapshotDir);
         this.rebuildIdleTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(50L, rebuildIdleTimeoutMs));
         this.lockRenewIntervalNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(10L, lockRenewIntervalMs));
@@ -332,6 +384,10 @@ public class LeaderboardSnapshotService {
         this.swapShadowScript = new DefaultRedisScript<>();
         this.swapShadowScript.setScriptText(SWAP_SHADOW_TO_LIVE_LUA);
         this.swapShadowScript.setResultType(Long.class);
+
+        this.activateGenScript = new DefaultRedisScript<>();
+        this.activateGenScript.setScriptText(ACTIVATE_GENERATION_LUA);
+        this.activateGenScript.setResultType(Long.class);
 
         LeaderboardSnapshot.SnapshotMetadata existing = latestSnapshotMetadata();
         if (existing != null && existing.capturedAt() != null) {
@@ -368,13 +424,18 @@ public class LeaderboardSnapshotService {
 
     public LeaderboardSnapshot.SnapshotMetadata captureSnapshot() {
         int effectivePartitions = Math.max(partitions, resolveActualPartitionCount());
-        int shards = keyspace.shardCount();
+        String activeGen = currentActiveGeneration();
+        LeaderboardKeyspace captureRoot = (activeGen != null && !activeGen.isBlank())
+                ? keyspace.withGeneration(activeGen)
+                : keyspace;
+        int shards = captureRoot.shardCount();
         Map<Integer, Long> partitionOffsets = new TreeMap<>();
+        Map<Integer, Map<Integer, Long>> shardPartitionOffsets = new TreeMap<>();
         List<LeaderboardSnapshot.SnapshotEntry> entries = new ArrayList<>();
         long totalPoints = 0L;
 
         for (int s = 0; s < shards; s++) {
-            LeaderboardKeyspace shardKs = keyspace.shard(s);
+            LeaderboardKeyspace shardKs = captureRoot.shard(s);
             List<String> keys = captureScriptKeys(shardKs, effectivePartitions);
             List<?> raw = executeCaptureWithPendingRetry(keys, effectivePartitions);
             if (raw == null || raw.size() < 2) {
@@ -394,6 +455,7 @@ public class LeaderboardSnapshotService {
                 }
             }
 
+            Map<Integer, Long> perShardMap = new TreeMap<>();
             for (int p = 0; p < rawCheckpoints.size(); p++) {
                 long cp = Long.parseLong(rawCheckpoints.get(p).toString());
                 if (cp < 0L) {
@@ -403,12 +465,14 @@ public class LeaderboardSnapshotService {
                     }
                 }
                 long finalCp = cp;
+                perShardMap.put(p, finalCp);
                 partitionOffsets.merge(p, finalCp, (a, b) -> {
                     if (a < 0L) return b;
                     if (b < 0L) return a;
                     return Math.min(a, b);
                 });
             }
+            shardPartitionOffsets.put(s, perShardMap);
 
             List<?> rawEntries = (List<?>) raw.get(1);
             for (int i = 0; i + 1 < rawEntries.size(); i += 2) {
@@ -424,20 +488,22 @@ public class LeaderboardSnapshotService {
         LeaderboardSnapshot snapshot = new LeaderboardSnapshot(
                 snapshotId,
                 now,
-                keyspace.leaderboardKey(),
+                captureRoot.leaderboardKey(),
                 deltaTopic,
                 effectivePartitions,
                 partitionOffsets,
                 entries,
                 totalPoints,
                 Map.of(),
-                markerTtlSeconds * 1000L
+                markerTtlSeconds * 1000L,
+                shardPartitionOffsets,
+                activeGen
         );
 
         persistSnapshot(snapshot);
         metrics.recordSnapshotCaptured();
-        log.info("Captured leaderboard snapshot id={} partitions={} shards={} companies={} totalPoints={}",
-                snapshotId, effectivePartitions, shards, entries.size(), totalPoints);
+        log.info("Captured leaderboard snapshot id={} partitions={} shards={} companies={} totalPoints={} gen={}",
+                snapshotId, effectivePartitions, shards, entries.size(), totalPoints, activeGen != null ? activeGen : "default");
         return snapshot.metadata();
     }
 
@@ -504,8 +570,19 @@ public class LeaderboardSnapshotService {
 
             String lockToken = UUID.randomUUID().toString();
             int shards = keyspace.shardCount();
-            List<LeaderboardKeyspace> acquiredLockShards = new ArrayList<>(shards);
+            List<LeaderboardKeyspace> acquiredLockShards = new ArrayList<>(shards + 1);
             try {
+                if (shards > 1) {
+                    Boolean acquiredGlobal = redisTemplate.opsForValue().setIfAbsent(
+                            keyspace.rebuildLockKey(),
+                            lockToken,
+                            Duration.ofMillis(REBUILD_LOCK_TTL_MS)
+                    );
+                    if (!Boolean.TRUE.equals(acquiredGlobal)) {
+                        throw new ConflictException("Concurrent rebuild already in progress");
+                    }
+                    acquiredLockShards.add(keyspace);
+                }
                 for (int s = 0; s < shards; s++) {
                     LeaderboardKeyspace shardKs = keyspace.shard(s);
                     Boolean acquired = redisTemplate.opsForValue().setIfAbsent(
@@ -520,6 +597,7 @@ public class LeaderboardSnapshotService {
                 }
 
                 String shadowGen = "rb-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+                String previousGeneration = shards > 1 ? currentActiveGeneration() : null;
                 long[] lastLockRenewNanos = new long[]{System.nanoTime()};
                 MessageListenerContainer container = stopProjectorContainer();
                 boolean cutoverSucceeded = false;
@@ -527,8 +605,13 @@ public class LeaderboardSnapshotService {
                 try {
                     // Shadow keyspace rebuild: NEVER wipe the live serving leaderboard before cutover!
                     List<LeaderboardKeyspace> shadowShards = new ArrayList<>(shards);
-                    for (int s = 0; s < shards; s++) {
-                        shadowShards.add(keyspace.shard(s).shadow(shadowGen));
+                    if (shards == 1) {
+                        shadowShards.add(keyspace.shard(0).shadow(shadowGen));
+                    } else {
+                        LeaderboardKeyspace genRoot = keyspace.withGeneration(shadowGen);
+                        for (int s = 0; s < shards; s++) {
+                            shadowShards.add(genRoot.shard(s));
+                        }
                     }
 
                     int restoredCompanies = 0;
@@ -552,9 +635,15 @@ public class LeaderboardSnapshotService {
                     );
                     restoredMarkers += kafkaResult.reconstructedBarrierMarkers;
 
-                    // Verify lock ownership right up to atomic cutover and swap shadow -> live in 1 Lua script per shard.
                     forceRenewRebuildLocks(acquiredLockShards, lockToken, lastLockRenewNanos);
-                    swapAllShadowShardsToLive(shadowShards, lockToken, snapshot != null ? snapshot.partitionCount() : partitions);
+                    if (shards == 1) {
+                        swapAllShadowShardsToLive(shadowShards, lockToken, snapshot != null ? snapshot.partitionCount() : partitions);
+                    } else {
+                        activateGenerationPointer(keyspace.rebuildLockKey(), keyspace.activeGenerationKey(), lockToken, shadowGen);
+                        if (previousGeneration != null && !previousGeneration.isBlank() && !previousGeneration.equals(shadowGen)) {
+                            expireGenerationKeys(previousGeneration, generationRetentionSeconds);
+                        }
+                    }
                     cutoverSucceeded = true;
 
                     if (leaderboardService != null) {
@@ -588,7 +677,11 @@ public class LeaderboardSnapshotService {
                     );
                 } finally {
                     if (!cutoverSucceeded) {
-                        cleanupShadowKeys(shadowGen);
+                        if (shards == 1) {
+                            cleanupShadowKeys(shadowGen);
+                        } else {
+                            cleanupGenerationKeys(shadowGen);
+                        }
                     }
                     if (container != null && !container.isRunning()) {
                         container.start();
@@ -605,6 +698,94 @@ public class LeaderboardSnapshotService {
             }
         } finally {
             localRebuildInProgress.set(false);
+        }
+    }
+
+    public String currentActiveGeneration() {
+        var valueOps = redisTemplate.opsForValue();
+        if (valueOps == null) {
+            return null;
+        }
+        String val = valueOps.get(keyspace.activeGenerationKey());
+        return (val != null && !val.isBlank()) ? val.trim() : null;
+    }
+
+    public String rollbackGeneration(String targetGeneration) {
+        if (targetGeneration == null || targetGeneration.isBlank()) {
+            throw new IllegalArgumentException("targetGeneration must not be blank");
+        }
+        String trimmed = targetGeneration.trim();
+        LeaderboardKeyspace targetRoot = keyspace.withGeneration(trimmed);
+        boolean foundAny = false;
+        for (int s = 0; s < targetRoot.shardCount(); s++) {
+            if (!scanPatternKeys(targetRoot.shard(s).scanPattern()).isEmpty()) {
+                foundAny = true;
+                break;
+            }
+        }
+        if (!foundAny) {
+            throw new IllegalArgumentException("Generation keys not found or already expired: " + trimmed);
+        }
+
+        String lockToken = UUID.randomUUID().toString();
+        Boolean acquired = redisTemplate.opsForValue().setIfAbsent(
+                keyspace.rebuildLockKey(),
+                lockToken,
+                Duration.ofMillis(REBUILD_LOCK_TTL_MS)
+        );
+        if (!Boolean.TRUE.equals(acquired)) {
+            throw new ConflictException("Concurrent rebuild/rollback in progress");
+        }
+        try {
+            activateGenerationPointer(keyspace.rebuildLockKey(), keyspace.activeGenerationKey(), lockToken, trimmed);
+            if (leaderboardService != null) {
+                leaderboardService.invalidateTopCache();
+            }
+            return trimmed;
+        } finally {
+            try {
+                redisTemplate.execute(releaseLockScript, List.of(keyspace.rebuildLockKey()), lockToken);
+            } catch (Exception ex) {
+                log.warn("Failed to release rollback lock cleanly", ex);
+            }
+        }
+    }
+
+    private void activateGenerationPointer(String lockKey, String activeGenKey, String lockToken, String newGen) {
+        Long activated = redisTemplate.execute(activateGenScript, List.of(lockKey, activeGenKey), lockToken, newGen);
+        if (!Long.valueOf(1L).equals(activated)) {
+            throw new IllegalStateException("Failed atomic active-generation pointer cutover to " + newGen);
+        }
+    }
+
+    private void expireGenerationKeys(String oldGeneration, long retentionSec) {
+        LeaderboardKeyspace oldRoot = keyspace.withGeneration(oldGeneration);
+        for (int s = 0; s < oldRoot.shardCount(); s++) {
+            Set<String> keys = scanPatternKeys(oldRoot.shard(s).scanPattern());
+            if (keys.isEmpty()) {
+                continue;
+            }
+            redisTemplate.executePipelined((RedisCallback<Object>) conn -> {
+                for (String key : keys) {
+                    conn.keyCommands().expire(key.getBytes(StandardCharsets.UTF_8), retentionSec);
+                }
+                return null;
+            });
+            log.debug("Scheduled {}s rollback retention on {} keys for old generation {}", retentionSec, keys.size(), oldGeneration);
+        }
+    }
+
+    private void cleanupGenerationKeys(String generation) {
+        LeaderboardKeyspace genRoot = keyspace.withGeneration(generation);
+        for (int s = 0; s < genRoot.shardCount(); s++) {
+            Set<String> keys = scanPatternKeys(genRoot.shard(s).scanPattern());
+            if (!keys.isEmpty()) {
+                try {
+                    redisTemplate.delete(keys);
+                } catch (Exception ex) {
+                    log.warn("Failed to cleanup generation {} shard {} keys", generation, s, ex);
+                }
+            }
         }
     }
 
@@ -839,21 +1020,24 @@ public class LeaderboardSnapshotService {
             String lockToken,
             long[] lastLockRenewNanos
     ) {
-        List<Map.Entry<Integer, Long>> validCheckpoints = new ArrayList<>();
-        for (Map.Entry<Integer, Long> entry : snapshot.partitionOffsets().entrySet()) {
-            if (entry.getValue() != null && entry.getValue() >= 0L) {
-                validCheckpoints.add(entry);
-            }
-        }
-        if (validCheckpoints.isEmpty()) {
-            return;
-        }
+        int partCount = Math.max(partitions, snapshot.partitionCount());
         Expiration expiration = Expiration.seconds(markerTtlSeconds);
-        for (LeaderboardKeyspace shadowKs : shadowShards) {
-            for (int start = 0; start < validCheckpoints.size(); start += PIPELINE_BATCH_LIMIT) {
+        for (int s = 0; s < shadowShards.size(); s++) {
+            LeaderboardKeyspace shadowKs = shadowShards.get(s);
+            List<Map.Entry<Integer, Long>> shardCheckpoints = new ArrayList<>();
+            for (int p = 0; p < partCount; p++) {
+                long cp = snapshot.barrierOffsetFor(s, p);
+                if (cp >= 0L) {
+                    shardCheckpoints.add(Map.entry(p, cp));
+                }
+            }
+            if (shardCheckpoints.isEmpty()) {
+                continue;
+            }
+            for (int start = 0; start < shardCheckpoints.size(); start += PIPELINE_BATCH_LIMIT) {
                 renewRebuildLockIfDue(shadowKs.rebuildLockKey(), lockToken, lastLockRenewNanos);
-                int end = Math.min(validCheckpoints.size(), start + PIPELINE_BATCH_LIMIT);
-                List<Map.Entry<Integer, Long>> chunk = validCheckpoints.subList(start, end);
+                int end = Math.min(shardCheckpoints.size(), start + PIPELINE_BATCH_LIMIT);
+                List<Map.Entry<Integer, Long>> chunk = shardCheckpoints.subList(start, end);
                 List<Object> results = redisTemplate.executePipelined((RedisCallback<Object>) connection -> {
                     for (Map.Entry<Integer, Long> entry : chunk) {
                         byte[] keyBytes = shadowKs.checkpointKey(deltaTopic + ":" + entry.getKey())
@@ -1000,6 +1184,7 @@ public class LeaderboardSnapshotService {
                     topicPartitions,
                     beginning,
                     ending,
+                    snapshot,
                     barrierOffsets,
                     shadowShards,
                     lockToken,
@@ -1079,11 +1264,12 @@ public class LeaderboardSnapshotService {
         long lookupTimestampMs = Math.max(0L, minWindowStartMs - 60_000L);
         long fallbackEpochDay = snapshot.capturedAt().getEpochSecond() / SECONDS_PER_DAY;
 
+        int shards = shadowShards.size();
         Map<TopicPartition, Long> timeQuery = new LinkedHashMap<>();
         for (TopicPartition tp : topicPartitions) {
-            long barrier = barrierOffsets.getOrDefault(tp.partition(), -1L);
+            long maxBarrier = maxBarrierForPartition(snapshot, shards, tp.partition(), barrierOffsets);
             long endOffset = ending.getOrDefault(tp, 0L);
-            if (barrier >= 0L && beginning.getOrDefault(tp, 0L) < endOffset && lookupTimestampMs > 0L) {
+            if (maxBarrier >= 0L && beginning.getOrDefault(tp, 0L) < endOffset && lookupTimestampMs > 0L) {
                 timeQuery.put(tp, lookupTimestampMs);
             }
         }
@@ -1093,13 +1279,13 @@ public class LeaderboardSnapshotService {
 
         Map<TopicPartition, Long> barrierEndTargets = new LinkedHashMap<>();
         for (TopicPartition tp : topicPartitions) {
-            long barrier = barrierOffsets.getOrDefault(tp.partition(), -1L);
-            if (barrier < 0L) {
+            long maxBarrier = maxBarrierForPartition(snapshot, shards, tp.partition(), barrierOffsets);
+            if (maxBarrier < 0L) {
                 continue;
             }
             long startOffset = beginning.getOrDefault(tp, 0L);
             long endOffset = ending.getOrDefault(tp, 0L);
-            long targetExclusive = Math.min(endOffset, barrier + 1L);
+            long targetExclusive = Math.min(endOffset, maxBarrier + 1L);
             if (startOffset >= targetExclusive) {
                 continue;
             }
@@ -1121,7 +1307,6 @@ public class LeaderboardSnapshotService {
             return 0;
         }
 
-        int shards = shadowShards.size();
         Map<Integer, Map<Long, Set<String>>> markersByShardAndDay = new LinkedHashMap<>();
         int bufferedMarkers = 0;
         int totalWritten = 0;
@@ -1158,6 +1343,11 @@ public class LeaderboardSnapshotService {
                                 record.topic(), record.partition(), record.offset());
                         continue;
                     }
+                    int shardIdx = shards <= 1 ? 0 : keyspace.shardForCompany(delta.companyId());
+                    long shardBarrier = snapshot.barrierOffsetFor(shardIdx, record.partition());
+                    if (shardBarrier < 0L || record.offset() > shardBarrier) {
+                        continue;
+                    }
                     Instant windowStart = delta.windowStart();
                     if (windowStart != null && windowStart.toEpochMilli() < minWindowStartMs) {
                         continue;
@@ -1165,7 +1355,6 @@ public class LeaderboardSnapshotService {
                     long epochDay = windowStart != null
                             ? windowStart.getEpochSecond() / SECONDS_PER_DAY
                             : fallbackEpochDay;
-                    int shardIdx = shards <= 1 ? 0 : keyspace.shardForCompany(delta.companyId());
                     if (markersByShardAndDay
                             .computeIfAbsent(shardIdx, ignored -> new LinkedHashMap<>())
                             .computeIfAbsent(epochDay, ignored -> new LinkedHashSet<>())
@@ -1202,11 +1391,30 @@ public class LeaderboardSnapshotService {
         return written;
     }
 
+    private static long maxBarrierForPartition(
+            LeaderboardSnapshot snapshot,
+            int shards,
+            int partition,
+            Map<Integer, Long> fallbackMinBarriers
+    ) {
+        long max = fallbackMinBarriers.getOrDefault(partition, -1L);
+        if (snapshot != null) {
+            for (int s = 0; s < shards; s++) {
+                long b = snapshot.barrierOffsetFor(s, partition);
+                if (b > max) {
+                    max = b;
+                }
+            }
+        }
+        return max;
+    }
+
     private ReplayStats replaySuffixAfterBarrier(
             Consumer<String, CompanyRewardDelta> consumer,
             List<TopicPartition> topicPartitions,
             Map<TopicPartition, Long> beginning,
             Map<TopicPartition, Long> ending,
+            LeaderboardSnapshot snapshot,
             Map<Integer, Long> barrierOffsets,
             List<LeaderboardKeyspace> shadowShards,
             String lockToken,
@@ -1280,6 +1488,13 @@ public class LeaderboardSnapshotService {
                         Map<Integer, List<ConsumerRecord<String, CompanyRewardDelta>>> byShard = new LinkedHashMap<>();
                         for (ConsumerRecord<String, CompanyRewardDelta> r : bounded) {
                             int s = keyspace.shardForCompany(r.value().companyId());
+                            long shardBarrier = snapshot != null
+                                    ? snapshot.barrierOffsetFor(s, tp.partition())
+                                    : barrierOffsets.getOrDefault(tp.partition(), -1L);
+                            if (shardBarrier >= 0L && r.offset() <= shardBarrier) {
+                                // Already reflected in shard s's snapshot score; skip double-application.
+                                continue;
+                            }
                             byShard.computeIfAbsent(s, ignored -> new ArrayList<>()).add(r);
                         }
                         for (Map.Entry<Integer, List<ConsumerRecord<String, CompanyRewardDelta>>> e : byShard.entrySet()) {
@@ -1400,8 +1615,12 @@ public class LeaderboardSnapshotService {
 
     private long readLeaderboardTotalPoints() {
         long grandTotal = 0L;
-        for (int s = 0; s < keyspace.shardCount(); s++) {
-            byte[] keyBytes = keyspace.shard(s).leaderboardKey().getBytes(StandardCharsets.UTF_8);
+        String activeGen = currentActiveGeneration();
+        LeaderboardKeyspace root = (activeGen != null && !activeGen.isBlank())
+                ? keyspace.withGeneration(activeGen)
+                : keyspace;
+        for (int s = 0; s < root.shardCount(); s++) {
+            byte[] keyBytes = root.shard(s).leaderboardKey().getBytes(StandardCharsets.UTF_8);
             ScanOptions scanOptions = ScanOptions.scanOptions().count(1_000).build();
             Long total = redisTemplate.execute((RedisCallback<Long>) connection -> {
                 long sum = 0L;

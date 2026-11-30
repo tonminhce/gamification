@@ -16,7 +16,7 @@ import org.rocksdb.WriteBatch;
 import org.rocksdb.WriteOptions;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -25,20 +25,23 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Persistent, zero-TTL RocksDB implementation of {@link AuthoritativeRewardLedger}.
  *
- * <p>Uses atomic {@link WriteBatch} across four column families ({@code invoice_awards},
- * {@code company_balances}, {@code settled_deltas}, and {@code audit_log}) so delta settlement,
- * balance updates, audit trails, and lifetime invoice claims survive restarts and Redis wipes
- * without TTL expiration.
+ * <p>Uses atomic batched {@link WriteBatch} across four column families ({@code invoice_awards},
+ * {@code company_balances}, {@code settled_deltas}, and {@code audit_log}) plus pending manifest
+ * recovery markers so single-node deployments settle whole batches with a single {@code fsync}.
  */
 @Service
-@ConditionalOnProperty(name = "app.ledger.authoritative-enabled", havingValue = "true")
+@ConditionalOnExpression("${app.ledger.authoritative-enabled:false} and '${app.ledger.type:rocksdb}' == 'rocksdb'")
 public class RocksDbAuthoritativeRewardLedger implements AuthoritativeRewardLedger, AutoCloseable {
 
     static {
@@ -50,6 +53,7 @@ public class RocksDbAuthoritativeRewardLedger implements AuthoritativeRewardLedg
     private static final String CF_COMPANY_BALANCES = "company_balances";
     private static final String CF_SETTLED_DELTAS = "settled_deltas";
     private static final String CF_AUDIT_LOG = "audit_log";
+    private static final String PENDING_MANIFEST_PREFIX = "pm:";
     private static final byte[] APPLIED_MARKER = new byte[]{1};
 
     private final boolean syncWrites;
@@ -157,49 +161,162 @@ public class RocksDbAuthoritativeRewardLedger implements AuthoritativeRewardLedg
         if (delta == null || delta.deltaId() == null || delta.deltaPoints() == 0L) {
             return false;
         }
+        return settleDeltaBatch(List.of(delta)) > 0;
+    }
+
+    @Override
+    public int settleDeltaBatch(List<CompanyRewardDelta> deltas) {
+        if (deltas == null || deltas.isEmpty()) {
+            return 0;
+        }
         synchronized (writeLock) {
-            byte[] deltaKey = delta.deltaId().getBytes(StandardCharsets.UTF_8);
-            try {
-                if (db.get(settledDeltasHandle, deltaKey) != null) {
-                    return false;
-                }
-                byte[] companyKey = delta.companyId().getBytes(StandardCharsets.UTF_8);
-                byte[] existingBalanceBytes = db.get(companyBalancesHandle, companyKey);
-                long previousPoints = 0L;
-                if (existingBalanceBytes != null) {
-                    AuthoritativeBalance prev = jsonMapper.readValue(existingBalanceBytes, AuthoritativeBalance.class);
-                    previousPoints = prev.settledPoints();
-                }
-                long nextPoints = Math.max(0L, previousPoints + delta.deltaPoints());
+            try (WriteBatch batch = new WriteBatch()) {
+                Set<String> seenInBatch = new LinkedHashSet<>(deltas.size());
+                Map<String, Long> balanceCache = new HashMap<>();
+                Map<String, AuthoritativeBalance> updatedCompanies = new HashMap<>();
+                int settledCount = 0;
+                int reversals = 0;
                 Instant now = Instant.now();
-                AuthoritativeBalance updated = new AuthoritativeBalance(delta.companyId(), nextPoints, now);
 
-                String entryType = delta.deltaPoints() < 0L ? "REVERSAL" : "AWARD";
-                long seq = auditSequence.incrementAndGet();
-                String auditKeyStr = delta.companyId() + ":" + String.format("%020d", Long.MAX_VALUE - (now.toEpochMilli() * 1000L + (seq % 1000L))) + ":" + delta.deltaId();
-                CompanySettlementResponse.SettlementAuditEntry auditEntry = new CompanySettlementResponse.SettlementAuditEntry(
-                        delta.deltaId(),
-                        delta.deltaId(),
-                        entryType,
-                        delta.deltaPoints(),
-                        nextPoints,
-                        now
-                );
+                for (CompanyRewardDelta delta : deltas) {
+                    if (delta == null || delta.deltaId() == null || delta.deltaId().isBlank() || delta.deltaPoints() == 0L) {
+                        continue;
+                    }
+                    if (!seenInBatch.add(delta.deltaId())) {
+                        continue;
+                    }
+                    byte[] deltaKey = delta.deltaId().getBytes(StandardCharsets.UTF_8);
+                    if (db.get(settledDeltasHandle, deltaKey) != null) {
+                        continue;
+                    }
+                    long previousPoints = balanceCache.computeIfAbsent(delta.companyId(), cid -> {
+                        try {
+                            byte[] raw = db.get(companyBalancesHandle, cid.getBytes(StandardCharsets.UTF_8));
+                            if (raw == null) {
+                                return 0L;
+                            }
+                            return jsonMapper.readValue(raw, AuthoritativeBalance.class).settledPoints();
+                        } catch (RocksDBException ex) {
+                            throw new IllegalStateException("Failed to read balance for " + cid, ex);
+                        }
+                    });
+                    long nextPoints = Math.max(0L, previousPoints + delta.deltaPoints());
+                    balanceCache.put(delta.companyId(), nextPoints);
+                    updatedCompanies.put(delta.companyId(), new AuthoritativeBalance(delta.companyId(), nextPoints, now));
 
-                try (WriteBatch batch = new WriteBatch()) {
+                    String entryType = delta.deltaPoints() < 0L ? "REVERSAL" : "AWARD";
+                    long seq = auditSequence.incrementAndGet();
+                    String auditKeyStr = delta.companyId() + ":"
+                            + String.format("%020d", Long.MAX_VALUE - (now.toEpochMilli() * 1000L + (seq % 1000L)))
+                            + ":" + delta.deltaId();
+                    CompanySettlementResponse.SettlementAuditEntry auditEntry = new CompanySettlementResponse.SettlementAuditEntry(
+                            delta.deltaId(),
+                            delta.deltaId(),
+                            entryType,
+                            delta.deltaPoints(),
+                            nextPoints,
+                            now
+                    );
+
                     batch.put(settledDeltasHandle, deltaKey, APPLIED_MARKER);
-                    batch.put(companyBalancesHandle, companyKey, jsonMapper.writeValueAsBytes(updated));
                     batch.put(auditLogHandle, auditKeyStr.getBytes(StandardCharsets.UTF_8), jsonMapper.writeValueAsBytes(auditEntry));
-                    db.write(writeOptions, batch);
+                    settledCount++;
+                    if (delta.deltaPoints() < 0L) {
+                        reversals++;
+                    }
                 }
-                if (delta.deltaPoints() < 0L) {
+
+                if (settledCount == 0) {
+                    return 0;
+                }
+                for (Map.Entry<String, AuthoritativeBalance> entry : updatedCompanies.entrySet()) {
+                    batch.put(
+                            companyBalancesHandle,
+                            entry.getKey().getBytes(StandardCharsets.UTF_8),
+                            jsonMapper.writeValueAsBytes(entry.getValue())
+                    );
+                }
+                db.write(writeOptions, batch);
+                for (int i = 0; i < reversals; i++) {
                     metrics.recordReversalProcessed();
                 }
-                return true;
+                return settledCount;
             } catch (RocksDBException ex) {
-                throw new IllegalStateException("Failed to settle delta in authoritative reward ledger: " + delta.deltaId(), ex);
+                throw new IllegalStateException("Failed to settle delta batch in RocksDB authoritative reward ledger", ex);
             }
         }
+    }
+
+    @Override
+    public void stagePendingManifest(DedupeLedger.DeltaManifest manifest) {
+        if (manifest == null || manifest.deltaId() == null || manifest.deltaId().isBlank()) {
+            return;
+        }
+        synchronized (writeLock) {
+            try {
+                byte[] key = (PENDING_MANIFEST_PREFIX + manifest.deltaId()).getBytes(StandardCharsets.UTF_8);
+                db.put(defaultHandle, writeOptions, key, jsonMapper.writeValueAsBytes(manifest));
+            } catch (RocksDBException ex) {
+                throw new IllegalStateException("Failed to stage pending manifest in RocksDB ledger: " + manifest.deltaId(), ex);
+            }
+        }
+    }
+
+    @Override
+    public void commitManifestInvoices(DedupeLedger.DeltaManifest manifest) {
+        if (manifest == null) {
+            return;
+        }
+        AuthoritativeRewardLedger.super.commitManifestInvoices(manifest);
+        synchronized (writeLock) {
+            try {
+                byte[] key = (PENDING_MANIFEST_PREFIX + manifest.deltaId()).getBytes(StandardCharsets.UTF_8);
+                db.delete(defaultHandle, writeOptions, key);
+            } catch (RocksDBException ex) {
+                throw new IllegalStateException("Failed to remove committed pending manifest: " + manifest.deltaId(), ex);
+            }
+        }
+    }
+
+    @Override
+    public List<DedupeLedger.DeltaManifest> findPendingManifests(int limit) {
+        if (limit <= 0) {
+            return List.of();
+        }
+        byte[] prefix = PENDING_MANIFEST_PREFIX.getBytes(StandardCharsets.UTF_8);
+        List<DedupeLedger.DeltaManifest> result = new ArrayList<>();
+        try (RocksIterator it = db.newIterator(defaultHandle)) {
+            it.seek(prefix);
+            while (it.isValid() && result.size() < limit) {
+                if (!startsWith(it.key(), prefix)) {
+                    break;
+                }
+                result.add(jsonMapper.readValue(it.value(), DedupeLedger.DeltaManifest.class));
+                it.next();
+            }
+        }
+        return result;
+    }
+
+    @Override
+    public List<AuthoritativeBalance> listBalances(int offset, int limit) {
+        if (limit <= 0) {
+            return List.of();
+        }
+        List<AuthoritativeBalance> balances = new ArrayList<>();
+        int skipped = 0;
+        try (RocksIterator it = db.newIterator(companyBalancesHandle)) {
+            it.seekToFirst();
+            while (it.isValid() && balances.size() < limit) {
+                if (skipped < offset) {
+                    skipped++;
+                } else {
+                    balances.add(jsonMapper.readValue(it.value(), AuthoritativeBalance.class));
+                }
+                it.next();
+            }
+        }
+        return balances;
     }
 
     @Override

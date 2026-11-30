@@ -104,11 +104,12 @@ public class LeaderboardApplyService {
         if (deltas.isEmpty()) {
             return 0;
         }
-        if (keyspace.shardCount() <= 1) {
+        LeaderboardKeyspace targetRoot = resolveTargetRootKeyspace();
+        if (targetRoot.shardCount() <= 1) {
             int totalApplied = 0;
             for (int start = 0; start < deltas.size(); start += maxLuaBatchDeltas) {
                 List<CompanyRewardDelta> chunk = deltas.subList(start, Math.min(deltas.size(), start + maxLuaBatchDeltas));
-                totalApplied += applyInternal(keyspace, chunk.size(), chunk, null, markerId, -1L, "");
+                totalApplied += applyInternal(targetRoot, chunk.size(), chunk, null, markerId, -1L, "");
             }
             return totalApplied;
         }
@@ -118,12 +119,12 @@ public class LeaderboardApplyService {
             if (!EventValidation.isValidDelta(delta)) {
                 throw new IllegalArgumentException("Invalid CompanyRewardDelta in sharded batch");
             }
-            int shard = keyspace.shardForCompany(delta.companyId());
+            int shard = targetRoot.shardForCompany(delta.companyId());
             byShard.computeIfAbsent(shard, ignored -> new ArrayList<>()).add(delta);
         }
         int totalApplied = 0;
         for (Map.Entry<Integer, List<CompanyRewardDelta>> entry : byShard.entrySet()) {
-            LeaderboardKeyspace shardKs = keyspace.shard(entry.getKey());
+            LeaderboardKeyspace shardKs = targetRoot.shard(entry.getKey());
             List<CompanyRewardDelta> shardDeltas = entry.getValue();
             for (int start = 0; start < shardDeltas.size(); start += maxLuaBatchDeltas) {
                 List<CompanyRewardDelta> chunk = shardDeltas.subList(start, Math.min(shardDeltas.size(), start + maxLuaBatchDeltas));
@@ -148,9 +149,10 @@ public class LeaderboardApplyService {
         if (records.isEmpty()) {
             return 0;
         }
+        LeaderboardKeyspace targetRoot = resolveTargetRootKeyspace();
         String effectiveToken = lockToken != null ? lockToken : "";
-        if (keyspace.shardCount() <= 1) {
-            return applyChunkedToKeyspace(keyspace, records, markerId, effectiveToken);
+        if (targetRoot.shardCount() <= 1) {
+            return applyChunkedToKeyspace(targetRoot, records, markerId, effectiveToken);
         }
 
         Map<Integer, List<ConsumerRecord<String, CompanyRewardDelta>>> byShard = new LinkedHashMap<>();
@@ -159,16 +161,30 @@ public class LeaderboardApplyService {
             if (!EventValidation.isValidDelta(delta)) {
                 throw new IllegalArgumentException("Invalid CompanyRewardDelta in sharded batch");
             }
-            int shard = keyspace.shardForCompany(delta.companyId());
+            int shard = targetRoot.shardForCompany(delta.companyId());
             byShard.computeIfAbsent(shard, ignored -> new ArrayList<>()).add(record);
         }
 
         int totalApplied = 0;
         for (Map.Entry<Integer, List<ConsumerRecord<String, CompanyRewardDelta>>> entry : byShard.entrySet()) {
-            LeaderboardKeyspace shardKs = keyspace.shard(entry.getKey());
+            LeaderboardKeyspace shardKs = targetRoot.shard(entry.getKey());
             totalApplied += applyChunkedToKeyspace(shardKs, entry.getValue(), markerId, effectiveToken);
         }
         return totalApplied;
+    }
+
+    private LeaderboardKeyspace resolveTargetRootKeyspace() {
+        if (keyspace.shardCount() <= 1
+                || keyspace.namespace().contains(":gen:")
+                || keyspace.namespace().contains(":shadow:")) {
+            return keyspace;
+        }
+        var valueOps = redisTemplate.opsForValue();
+        if (valueOps == null) {
+            return keyspace;
+        }
+        String activeGen = valueOps.get(keyspace.activeGenerationKey());
+        return (activeGen != null && !activeGen.isBlank()) ? keyspace.withGeneration(activeGen) : keyspace;
     }
 
     private int applyChunkedToKeyspace(

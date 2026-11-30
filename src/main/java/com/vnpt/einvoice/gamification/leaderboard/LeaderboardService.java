@@ -46,9 +46,11 @@ public class LeaderboardService {
     private final boolean authoritativeDiscountEnabled;
     private final long topCacheTtlNanos;
     private final long staleMaxNanos;
+    private final long genCacheTtlNanos;
     private final RewardMetrics metrics;
     private final DefaultRedisScript<List<?>> rankAndScoreScript;
     private final TopCacheSlot topSnapshot = new TopCacheSlot();
+    private volatile CachedGeneration cachedGeneration = new CachedGeneration("", 0L);
 
     public LeaderboardService(
             StringRedisTemplate redisTemplate,
@@ -97,6 +99,29 @@ public class LeaderboardService {
         );
     }
 
+    public LeaderboardService(
+            StringRedisTemplate redisTemplate,
+            DiscountService discountService,
+            LeaderboardKeyspace keyspace,
+            AuthoritativeRewardLedger authoritativeLedger,
+            boolean authoritativeDiscountEnabled,
+            long topCacheTtlMs,
+            long staleMaxMs,
+            RewardMetrics metrics
+    ) {
+        this(
+                redisTemplate,
+                discountService,
+                keyspace,
+                authoritativeLedger,
+                authoritativeDiscountEnabled,
+                topCacheTtlMs,
+                staleMaxMs,
+                10L,
+                metrics
+        );
+    }
+
     @Autowired
     public LeaderboardService(
             StringRedisTemplate redisTemplate,
@@ -106,6 +131,7 @@ public class LeaderboardService {
             @Value("${app.ledger.authoritative-discount-enabled:false}") boolean authoritativeDiscountEnabled,
             @Value("${app.leaderboard.top-cache-ttl-ms:50}") long topCacheTtlMs,
             @Value("${app.leaderboard.stale-max-ms:5000}") long staleMaxMs,
+            @Value("${app.leaderboard.gen-cache-ttl-ms:10}") long genCacheTtlMs,
             RewardMetrics metrics
     ) {
         this.redisTemplate = redisTemplate;
@@ -115,6 +141,7 @@ public class LeaderboardService {
         this.authoritativeDiscountEnabled = authoritativeDiscountEnabled && this.authoritativeLedger.isEnabled();
         this.topCacheTtlNanos = Math.max(0L, topCacheTtlMs) * 1_000_000L;
         this.staleMaxNanos = Math.max(this.topCacheTtlNanos, Math.max(0L, staleMaxMs) * 1_000_000L);
+        this.genCacheTtlNanos = Math.max(0L, genCacheTtlMs) * 1_000_000L;
         this.metrics = metrics != null ? metrics : RewardMetrics.noop();
         this.rankAndScoreScript = new DefaultRedisScript<>();
         this.rankAndScoreScript.setLocation(new ClassPathResource("scripts/rank_and_score.lua"));
@@ -128,30 +155,34 @@ public class LeaderboardService {
 
     public void invalidateTopCache() {
         topSnapshot.snapshot = null;
+        cachedGeneration = null;
     }
 
     public LeaderboardResponse top(int limit) {
         long startNanos = System.nanoTime();
         try {
+            // Capture active generation once per request so all shards are queried consistently.
+            LeaderboardKeyspace reqKs = resolveRequestKeyspace();
+            String reqNamespace = reqKs.namespace();
+
             if (topCacheTtlNanos <= 0L || limit > CACHED_TOP_LIMIT) {
-                return loadTop(limit);
+                return loadTop(reqKs, limit);
             }
 
             long now = System.nanoTime();
             CachedTop current = topSnapshot.snapshot;
-            if (current != null) {
+            if (current != null && reqNamespace.equals(current.generationNamespace())) {
                 long ageNanos = now - current.loadedAtNanos();
                 if (ageNanos < topCacheTtlNanos) {
                     return slice(current.response(), limit);
                 }
                 if (ageNanos < staleMaxNanos) {
-                    // Asynchronous single-flight stale-while-revalidate keeps caller read P95 sub-millisecond
-                    // under heavy Redis write load instead of blocking an unlucky request thread every 50ms.
                     if (topSnapshot.refreshing.compareAndSet(false, true)) {
                         Thread.startVirtualThread(() -> {
                             try {
-                                LeaderboardResponse fresh = loadTop(CACHED_TOP_LIMIT);
-                                topSnapshot.snapshot = new CachedTop(fresh, System.nanoTime());
+                                LeaderboardKeyspace refreshKs = resolveRequestKeyspace();
+                                LeaderboardResponse fresh = loadTop(refreshKs, CACHED_TOP_LIMIT);
+                                topSnapshot.snapshot = new CachedTop(fresh, System.nanoTime(), refreshKs.namespace());
                             } catch (Exception ignored) {
                                 // Keep serving bounded-stale snapshot until next refresh or staleMaxNanos bypass.
                             } finally {
@@ -162,12 +193,10 @@ public class LeaderboardService {
                     return slice(current.response(), limit);
                 }
 
-                // Beyond staleMaxNanos: first contender refreshes top-100 synchronously; while that refresh
-                // is in flight, a single bypass caller fetches the exact requested limit directly from Redis.
                 if (topSnapshot.refreshing.compareAndSet(false, true)) {
                     try {
-                        LeaderboardResponse fresh = loadTop(CACHED_TOP_LIMIT);
-                        topSnapshot.snapshot = new CachedTop(fresh, System.nanoTime());
+                        LeaderboardResponse fresh = loadTop(reqKs, CACHED_TOP_LIMIT);
+                        topSnapshot.snapshot = new CachedTop(fresh, System.nanoTime(), reqNamespace);
                         return slice(fresh, limit);
                     } finally {
                         topSnapshot.refreshing.set(false);
@@ -175,9 +204,9 @@ public class LeaderboardService {
                 }
                 if (topSnapshot.staleBypassRefreshing.compareAndSet(false, true)) {
                     try {
-                        LeaderboardResponse fresh = loadTop(limit);
+                        LeaderboardResponse fresh = loadTop(reqKs, limit);
                         if (limit >= CACHED_TOP_LIMIT) {
-                            topSnapshot.snapshot = new CachedTop(fresh, System.nanoTime());
+                            topSnapshot.snapshot = new CachedTop(fresh, System.nanoTime(), reqNamespace);
                         }
                         return fresh;
                     } finally {
@@ -187,12 +216,11 @@ public class LeaderboardService {
                 return slice(current.response(), limit);
             }
 
-            // Cold-start synchronization prevents a Redis stampede before the first snapshot exists.
             synchronized (topSnapshot.initLock) {
                 current = topSnapshot.snapshot;
-                if (current == null) {
-                    LeaderboardResponse fresh = loadTop(CACHED_TOP_LIMIT);
-                    topSnapshot.snapshot = new CachedTop(fresh, System.nanoTime());
+                if (current == null || !reqNamespace.equals(current.generationNamespace())) {
+                    LeaderboardResponse fresh = loadTop(reqKs, CACHED_TOP_LIMIT);
+                    topSnapshot.snapshot = new CachedTop(fresh, System.nanoTime(), reqNamespace);
                     return slice(fresh, limit);
                 }
                 return slice(current.response(), limit);
@@ -210,20 +238,20 @@ public class LeaderboardService {
         return new LeaderboardResponse(limit, all.subList(0, limit));
     }
 
-    private LeaderboardResponse loadTop(int limit) {
-        if (keyspace.shardCount() <= 1) {
+    private LeaderboardResponse loadTop(LeaderboardKeyspace reqKs, int limit) {
+        if (reqKs.shardCount() <= 1) {
             Set<ZSetOperations.TypedTuple<String>> tuples = redisTemplate.opsForZSet()
-                    .reverseRangeWithScores(keyspace.leaderboardKey(), 0, limit - 1);
+                    .reverseRangeWithScores(reqKs.leaderboardKey(), 0, limit - 1);
             if (tuples == null || tuples.isEmpty()) {
                 return new LeaderboardResponse(limit, List.of());
             }
             return rankTuples(limit, tuples);
         }
 
-        int shards = keyspace.shardCount();
+        int shards = reqKs.shardCount();
         List<Object> rawShardResults = redisTemplate.executePipelined((RedisCallback<Object>) connection -> {
             for (int s = 0; s < shards; s++) {
-                byte[] boardKey = keyspace.shard(s).leaderboardKey().getBytes(StandardCharsets.UTF_8);
+                byte[] boardKey = reqKs.shard(s).leaderboardKey().getBytes(StandardCharsets.UTF_8);
                 connection.zSetCommands().zRevRangeWithScores(boardKey, 0, limit - 1);
             }
             return null;
@@ -292,7 +320,8 @@ public class LeaderboardService {
     public PointsResponse points(String companyId) {
         long startNanos = System.nanoTime();
         try {
-            String boardKey = boardKeyForCompany(companyId);
+            LeaderboardKeyspace reqKs = resolveRequestKeyspace();
+            String boardKey = boardKeyForCompany(reqKs, companyId);
             Double score = redisTemplate.opsForZSet().score(boardKey, companyId);
             return new PointsResponse(companyId, score == null ? 0L : Math.round(score));
         } finally {
@@ -303,7 +332,8 @@ public class LeaderboardService {
     public RankResponse rank(String companyId) {
         long startNanos = System.nanoTime();
         try {
-            ScoreAndRank result = fetchScoreAndRank(companyId);
+            LeaderboardKeyspace reqKs = resolveRequestKeyspace();
+            ScoreAndRank result = fetchScoreAndRank(reqKs, companyId);
             return new RankResponse(companyId, result != null ? result.rank() : null);
         } finally {
             metrics.recordLeaderboardRead(System.nanoTime() - startNanos);
@@ -324,7 +354,8 @@ public class LeaderboardService {
                         SOURCE_AUTHORITATIVE_LEDGER
                 );
             }
-            String boardKey = boardKeyForCompany(companyId);
+            LeaderboardKeyspace reqKs = resolveRequestKeyspace();
+            String boardKey = boardKeyForCompany(reqKs, companyId);
             Double score = redisTemplate.opsForZSet().score(boardKey, companyId);
             long points = score == null ? 0L : Math.round(score);
             return new DiscountDecision(
@@ -353,7 +384,8 @@ public class LeaderboardService {
                         entries
                 );
             }
-            String boardKey = boardKeyForCompany(companyId);
+            LeaderboardKeyspace reqKs = resolveRequestKeyspace();
+            String boardKey = boardKeyForCompany(reqKs, companyId);
             Double score = redisTemplate.opsForZSet().score(boardKey, companyId);
             long points = score == null ? 0L : Math.round(score);
             return new CompanySettlementResponse(
@@ -372,7 +404,8 @@ public class LeaderboardService {
     public CompanySummaryResponse summary(String companyId) {
         long startNanos = System.nanoTime();
         try {
-            ScoreAndRank result = fetchScoreAndRank(companyId);
+            LeaderboardKeyspace reqKs = resolveRequestKeyspace();
+            ScoreAndRank result = fetchScoreAndRank(reqKs, companyId);
             long points = result != null ? result.points() : 0L;
             Long rank = result != null ? result.rank() : null;
             if (authoritativeDiscountEnabled && authoritativeLedger.isEnabled()) {
@@ -389,9 +422,9 @@ public class LeaderboardService {
         }
     }
 
-    private ScoreAndRank fetchScoreAndRank(String companyId) {
-        if (keyspace.shardCount() <= 1) {
-            List<?> raw = redisTemplate.execute(rankAndScoreScript, List.of(keyspace.leaderboardKey()), companyId);
+    private ScoreAndRank fetchScoreAndRank(LeaderboardKeyspace reqKs, String companyId) {
+        if (reqKs.shardCount() <= 1) {
+            List<?> raw = redisTemplate.execute(rankAndScoreScript, List.of(reqKs.leaderboardKey()), companyId);
             if (raw == null || raw.size() < 2) {
                 return null;
             }
@@ -400,19 +433,19 @@ public class LeaderboardService {
             return new ScoreAndRank(points, higherScores + 1);
         }
 
-        String owningBoard = boardKeyForCompany(companyId);
+        String owningBoard = boardKeyForCompany(reqKs, companyId);
         Double rawScore = redisTemplate.opsForZSet().score(owningBoard, companyId);
         if (rawScore == null) {
             return null;
         }
         double score = rawScore;
-        int shards = keyspace.shardCount();
+        int shards = reqKs.shardCount();
         org.springframework.data.domain.Range<Double> exclusiveAbove =
                 org.springframework.data.domain.Range.from(org.springframework.data.domain.Range.Bound.exclusive(score))
                         .to(org.springframework.data.domain.Range.Bound.unbounded());
         List<Object> counts = redisTemplate.executePipelined((RedisCallback<Object>) connection -> {
             for (int s = 0; s < shards; s++) {
-                byte[] boardKey = keyspace.shard(s).leaderboardKey().getBytes(StandardCharsets.UTF_8);
+                byte[] boardKey = reqKs.shard(s).leaderboardKey().getBytes(StandardCharsets.UTF_8);
                 connection.zSetCommands().zCount(boardKey, exclusiveAbove);
             }
             return null;
@@ -426,11 +459,30 @@ public class LeaderboardService {
         return new ScoreAndRank(Math.round(score), totalHigher + 1L);
     }
 
-    private String boardKeyForCompany(String companyId) {
+    private LeaderboardKeyspace resolveRequestKeyspace() {
         if (keyspace.shardCount() <= 1) {
-            return keyspace.leaderboardKey();
+            return keyspace;
         }
-        return keyspace.shard(keyspace.shardForCompany(companyId)).leaderboardKey();
+        var valueOps = redisTemplate.opsForValue();
+        if (valueOps == null) {
+            return keyspace;
+        }
+        long now = System.nanoTime();
+        CachedGeneration cached = cachedGeneration;
+        if (cached != null && genCacheTtlNanos > 0L && (now - cached.loadedAtNanos()) < genCacheTtlNanos) {
+            return cached.generation().isEmpty() ? keyspace : keyspace.withGeneration(cached.generation());
+        }
+        String gen = valueOps.get(keyspace.activeGenerationKey());
+        String normalized = (gen != null && !gen.isBlank()) ? gen.trim() : "";
+        cachedGeneration = new CachedGeneration(normalized, now);
+        return normalized.isEmpty() ? keyspace : keyspace.withGeneration(normalized);
+    }
+
+    private String boardKeyForCompany(LeaderboardKeyspace reqKs, String companyId) {
+        if (reqKs.shardCount() <= 1) {
+            return reqKs.leaderboardKey();
+        }
+        return reqKs.shard(reqKs.shardForCompany(companyId)).leaderboardKey();
     }
 
     private record CompanyScore(String companyId, double score) {
@@ -439,7 +491,10 @@ public class LeaderboardService {
     private record ScoreAndRank(long points, long rank) {
     }
 
-    private record CachedTop(LeaderboardResponse response, long loadedAtNanos) {
+    private record CachedGeneration(String generation, long loadedAtNanos) {
+    }
+
+    private record CachedTop(LeaderboardResponse response, long loadedAtNanos, String generationNamespace) {
     }
 
     private static final class TopCacheSlot {

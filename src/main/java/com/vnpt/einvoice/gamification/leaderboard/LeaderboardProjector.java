@@ -155,13 +155,17 @@ public class LeaderboardProjector {
     }
 
     private void settleInAuthoritativeLedger(List<ConsumerRecord<String, CompanyRewardDelta>> records) {
-        if (!authoritativeLedger.isEnabled()) {
+        if (!authoritativeLedger.isEnabled() || records == null || records.isEmpty()) {
             return;
         }
+        List<CompanyRewardDelta> deltas = new ArrayList<>(records.size());
         for (ConsumerRecord<String, CompanyRewardDelta> record : records) {
             if (record.value() != null) {
-                authoritativeLedger.settleDelta(record.value());
+                deltas.add(record.value());
             }
+        }
+        if (!deltas.isEmpty()) {
+            authoritativeLedger.settleDeltaBatch(deltas);
         }
     }
 

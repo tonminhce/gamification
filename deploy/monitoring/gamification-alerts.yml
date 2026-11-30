@@ -144,3 +144,12 @@ groups:
         annotations:
           summary: "Ingress lag-aware backpressure shedding active"
           description: "Downstream consumer lag or estimated queue age breached threshold; ingress is shedding with 503 Retry-After."
+
+      - alert: GamificationReconciliationDriftDetected
+        expr: increase(gamification_reconciliation_drift_companies_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Drift detected between Authoritative Ledger and Redis leaderboard"
+          description: "LeaderboardReconciliationService detected and repaired projection drift relative to shared authoritative ledger."
